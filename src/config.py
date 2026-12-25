@@ -1,0 +1,71 @@
+"""Training configuration (single source of truth for a run)."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from .models import MEMBER_NAMES
+
+
+@dataclass
+class TrainConfig:
+    seed: int = 42
+    n_jobs: int = 2
+    val_frac: float = 0.2          # README split: last 20% of shuffled file
+    members: tuple = field(default_factory=lambda: tuple(MEMBER_NAMES))
+
+    # Feature builder
+    clip_lo_q: float = 0.001
+    clip_hi_q: float = 0.999
+    skew_threshold: float = 1.0
+    use_missing_indicators: bool = True
+    use_abs: bool = True
+    use_signed_log: bool = True
+    use_squares: bool = False
+    use_row_aggs: bool = True
+    use_interactions: bool = True
+    n_interaction_pairs: int = 24
+    pair_screen_rows: int = 60_000
+
+    # Optional training-row outlier removal (default: clip only)
+    drop_extreme_rows: bool = False
+    extreme_z: float = 10.0
+    isolation_filter: bool = False
+    isolation_contamination: float = 0.005
+
+    # GA feature selection
+    skip_ga_features: bool = False
+    ga_feature_pop: int = 14
+    ga_feature_gens: int = 14
+    ga_eval_train_rows: int = 50_000
+    ga_eval_val_rows: int = 20_000
+    ga_min_features: int = 20
+
+    # OOF + members
+    oof_splits: int = 3
+    rf_max_rows: int = 100_000
+
+    # GA ensemble weights/offsets
+    skip_ga_weights: bool = False
+    ga_weight_pop: int = 18
+    ga_weight_gens: int = 30
+
+    final_fit: str = "full"        # "full" (100% data) | "train80"
+    quick: bool = False
+
+    def apply_quick(self):
+        self.quick = True
+        self.ga_feature_pop = 8
+        self.ga_feature_gens = 5
+        self.ga_eval_train_rows = 20_000
+        self.ga_eval_val_rows = 8_000
+        self.oof_splits = 2
+        self.rf_max_rows = 30_000
+        self.ga_weight_pop = 10
+        self.ga_weight_gens = 10
+        self.n_interaction_pairs = 8
+        self.pair_screen_rows = 20_000
+        return self
+
+    @property
+    def member_level(self):
+        return "fast" if self.quick else "full"

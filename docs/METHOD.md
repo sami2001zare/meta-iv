@@ -1,0 +1,240 @@
+# Method — metaheuristic feature engineering + ensemble for Benchmark 2
+
+## 0. Contract first: Benchmark 1 (PDF) vs Benchmark 2 (this repo)
+
+The uploaded student guide (`EA_Phase1_Student_Guide.pdf`) describes
+**Benchmark 1**: time-ordered rows, a multi-row causal window (warm-up
+rows unscored), `benchmark_id: "benchmark_1"`.
+
+This repository implements **Benchmark 2**, and its README + JSON schema
+are the operative contract for our submission:
+
+| Aspect | Benchmark 2 (this repo) |
+|---|---|
+| Rows | Shuffled; every row is a standalone prediction |
+| Window | Exactly 1 row (`lookback=1`), no warm-up, all test rows scored |
+| Inputs | 117 anonymized numeric features, no `time`/`row_id`/OHLCV |
+| Hidden test | 52,908 rows from a *separate time period*, shuffled after splitting |
+| Manifest | `benchmark_id` must be `"benchmark_2"` (`schemas/manifest.schema.json`) |
+| Score | `0.5 * OvR-AUC(hard labels) + 0.5 * Macro-F1`, MCC tie-break |
+
+Consequences that shape the whole design:
+
+1. **No rolling/shifted/lag features across rows.** They would be
+   leakage in training and impossible at inference (the harness hands
+   us one shuffled row). All feature engineering is *row-wise*: each
+   feature is a function of a single row plus statistics fitted on
+   training data only.
+2. **"Time series" is handled through validation honesty, not features.**
+   Overlapping label horizons make shuffled rows statistically dependent,
+   so local validation is optimistic. We therefore (a) do all selection
+   inside the first 80% of the file, (b) touch the last-20% holdout
+   exactly once, (c) prefer simple/regularized choices under shift, and
+   (d) refit on 100% only with structure frozen.
+3. The packaged `Model.update` reads the **last row** of whatever window
+   it is handed, so it is also well-defined if ever called with a
+   multi-row window.
+
+> Before submitting, confirm with the TAs that this repo's Benchmark 2
+> schema is the one the leaderboard expects (the PDF example shows
+> `benchmark_1`). The manifest in `submission/` follows the repo schema.
+
+## 1. Data
+
+- `data/data_snappy.parquet` (248 MB, Git LFS): ~316k rows × (117
+  features + `label` ∈ {-1, 0, 1}); the README's 63,228-row validation
+  slice is 20% of 316,140 rows. On a fresh clone run `git lfs pull`.
+- Class 0 is a real class ("neither barrier hit"), not missing data.
+- Some values are missing; a few may be ±inf (treated as missing).
+- Imbalance is handled with class weights / balanced subsampling and
+  explicit per-class offsets (below), never by resampling the holdout.
+
+EDA: `python scripts/eda.py --data data/data_snappy.parquet`
+(writes `reports/eda.json/.md`).
+
+## 2. Outliers & missing values (Cookbook ch. 01 + ch. 05)
+
+Always-on (fitted on the training section only, saved in the bundle):
+
+- ±inf → NaN; **median imputation** with fitted medians.
+- **Winsorization**: clip every column to its fitted [0.1%, 99.9%]
+  quantiles. Gross outliers therefore cannot dominate linear members
+  or distort fold statistics, at inference or in training.
+- **Missingness indicators** for every column that had any missing
+  value in training (missingness itself is often informative).
+
+Optional training-row removal (off by default, flags
+`--drop-extreme-rows`, `--isolation-filter` in `src/outliers.py`):
+drop training rows with any |robust z| > 10 (median/IQR) or flagged by
+an IsolationForest. Default is *clip, don't drop*: in barrier-hit data
+the extreme rows are disproportionately the ±1 outcomes, so deleting
+them can delete the signal we are asked to predict. If you enable a
+filter, compare the untouched-holdout score with and without it — the
+pipeline reports dropped rows by class so the effect is visible.
+
+## 3. Row-wise feature engineering (Cookbook ch. 03/07/08, adapted)
+
+Candidate columns produced by `src/features.py` from the 117 inputs
+(≈350 candidates before selection):
+
+| Block | Cookbook recipe | Idea |
+|---|---|---|
+| base | ch. 05 capping/winsorize + ch. 01 median impute | clipped, imputed values |
+| `miss::` | ch. 01 Recipe 6 (mark imputed) | missingness pattern |
+| `abs::` | ch. 08 combine-with-functions | magnitude regardless of sign (volatility-like) |
+| `slog::` | ch. 03 log/power transforms | signed log1p for columns with \|skew\| > 1 only |
+| `sq::` (off by default) | ch. 08 polynomial | squares of clipped values |
+| `agg::` (9) | ch. 08 combine features | row mean/std/min/max/median/q25/q75, fraction positive, mean \|x\| across the row's (already normalized) features — a per-row "overall state" summary |
+| `prod::` / `ratio::` | ch. 08 Recipe 1/3 | products and guarded ratios xᵢ/xⱼ for the top-24 pairs screened by class separation (η² of the product across classes, computed on ≤60k training rows) |
+
+Datetime (ch. 06), discretization (ch. 04), target encoding (ch. 02),
+tsfresh/featuretools-over-time (ch. 09/10) are *not* applicable: no
+timestamps, no categoricals, and a one-row window. Scaling (ch. 07) is
+inside the linear members (RobustScaler).
+
+Every transform is a pure per-row function of fitted training
+statistics, so transforming a batch row-by-row gives identical results
+(unit-tested).
+
+## 4. Metaheuristic search (Evolutionary Algorithms core of the project)
+
+Two GAs (`src/ga.py`, seeded, numpy-only), both maximizing the official
+hard-label score `0.5·AUC + 0.5·Macro-F1` (fast confusion-matrix
+equivalent, verified to match `ea_sdk.metrics.evaluate` to 1e-9):
+
+1. **Feature-selection GA** — binary mask over candidate columns.
+   Fitness: fast LightGBM (180 trees) trained on a ≤50k-row subsample
+   of an internal split of the training 80%, scored on its internal
+   validation part, minus a tiny parsimony penalty (1e-5/feature).
+   The all-features mask is seeded in generation 0, so the GA never
+   ends worse than "keep everything" on its own fitness.
+2. **Ensemble-weight + class-offset GA** — genes decode to simplex
+   ensemble weights and log-offsets for classes {0, 1} (class −1 fixed
+   at 0; only relative offsets matter). Fitness: score of the combined
+   **out-of-fold** probabilities, followed by deterministic pattern
+   search. Offsets matter because both AUC and Macro-F1 are computed
+   from the *hard* labels: shifting the decision threshold per class
+   trades per-class recall directly in the ranked metric.
+
+Anti-overfitting discipline (per the guide's advice): GA fitness is
+averaged over internal folds/splits rather than a single split, the
+last-20% holdout is never seen by either GA, and the final refit
+freezes mask/weights/offsets. Seeds are fixed and recorded in
+`reports/train_summary.json`.
+
+## 5. Ensemble members (`src/models.py`)
+
+| Member | Model | Diversity role |
+|---|---|---|
+| `lgbm_a` | LightGBM multiclass, 650 trees, lr .05, 63 leaves, class_weight=balanced, colsample .8 | main GBDT |
+| `lgbm_b` | LightGBM **multiclassova**, 500 trees, lr .06, 31 leaves, natural priors, colsample .65, α=.1 | different objective/geometry |
+| `random_forest` | RF 120 trees, depth ≤15, min_leaf 10, balanced subsample, ≤100k rows | bagging decorrelation |
+| `logreg` | Multinomial logistic regression (C=.1, balanced) on RobustScaler pipeline | linear boundary |
+| `lda` | LDA with shrinkage on RobustScaler pipeline | second, very different linear rule (cheap) |
+
+Probabilities are aligned to LABEL_ORDER [-1, 0, 1] per member before
+combining. Near-zero-weight members are pruned from the package
+(renormalized) so they cost neither latency nor size.
+
+## 6. Model disagreement (`src/disagreement.py`)
+
+Computed on the 3-fold OOF probabilities of the training 80% and saved
+to `reports/disagreement.json/.md`:
+
+- per-member OOF score/AUC/Macro-F1/MCC/accuracy;
+- pairwise disagreement rate, Cohen's κ, error correlation;
+- oracle score (correct if *any* member is correct) — headroom from
+  perfect member selection;
+- ensemble vs best-single gain, and scores restricted to unanimous vs
+  contested rows.
+
+Use it as a sanity gate: if the GA-weighted ensemble does not beat the
+best single member OOF, or disagreement ≈ 0, the ensemble is not buying
+anything — simplify (e.g. `--members lgbm_a,lgbm_b`) rather than ship
+complexity. High oracle-minus-ensemble gaps suggest member diversity
+is real but weight tuning is the bottleneck to improve.
+
+## 7. Validation protocol
+
+```
+file (shuffled order as given)
+├── first 80% ── builder fit → GA features (internal split) → OOF×3 →
+│     disagreement → GA weights/offsets → members fit
+│        └── last 20% : evaluated ONCE (official SDK metrics)
+└── final package    : builder values + members refit on 100%
+                       (mask/weights/offsets/structure frozen)
+                       [--final-fit train80 keeps the verified members]
+```
+
+Local numbers are **not** leaderboard numbers: shuffled rows with
+overlapping horizons leak regime information across the split, and the
+hidden test is a different time period. Treat the holdout as a
+relative comparison and a smoke check, and prefer robust choices
+(clipping, bounded offsets, moderate trees) over holdout squeezing.
+
+## 8. Package & inference budget
+
+`submission/` contains `manifest.json` (benchmark_2), `model.py`,
+`requirements.txt` (server-preinstalled pins from the guide +
+`lightgbm==4.6.0`), and `artifacts/bundle.joblib` (written by training).
+
+Server limits (guide): 2 CPU cores, 4 GB RAM, ZIP ≤ 200 MB, all 52,908
+test rows within 20 minutes, one row per `update()` call.
+
+Fast paths in the packaged model (all verified bit-exact vs sklearn):
+
+- LightGBM: raw `Booster.predict` (≈0.3–0.6 ms/row) instead of the
+  sklearn wrapper (also avoids per-row feature-name warnings).
+- RandomForest: manual tree traversal over stored arrays
+  (≈0.8 ms/row) instead of `predict_proba` (≈24 ms/row at n_jobs=2 —
+  joblib dispatch per call would alone risk the 20-minute budget).
+- LR/LDA pipelines kept as sklearn objects (≈0.4 ms each).
+
+Measured end-to-end on synthetic data (quick config): 2.3 ms/row
+including the harness-style per-row DataFrame slicing ⇒ ≈2 minutes for
+52,908 rows. `update()` never raises: any failure returns the stored
+majority-class fallback (an exception, even in warm-up, rejects a
+submission). Check `bundle_size_mb` in the training summary; if it
+approaches 200 MB, reduce RF trees/depth or LightGBM estimators.
+
+Pickle-version hygiene: train with `requirements-training.txt`
+(Python 3.12, same sklearn/lightgbm versions as the package pins) so
+artifacts load on the server without version warnings.
+
+## 9. How to run
+
+```bash
+git lfs pull                                    # fetch the 248 MB parquet
+python3.12 -m venv .venv && .venv/bin/pip install -r requirements-training.txt
+
+.venv/bin/python scripts/eda.py                 # EDA -> reports/
+.venv/bin/python -m src.train --data data/data_snappy.parquet --quick   # smoke (~2 min)
+.venv/bin/python -m src.train --data data/data_snappy.parquet           # full run
+# local replay check (needs CSV; see scripts/parquet_to_csv.py):
+.venv/bin/python ea_sdk/replay.py --package submission --data data/train_benchmark_2.csv
+
+cd submission && zip -r ../my_submission.zip manifest.json model.py artifacts requirements.txt
+```
+
+Full-run cost on a 2-core/4 GB box is dominated by the feature GA,
+3-fold OOF and five final fits — budget roughly 1–2 hours; use
+`--n-jobs 4`+ on a bigger machine, or trim via `--ga-*` equivalents in
+`src/config.py` (config dataclass) for a first submission. Every run
+writes `reports/{eda,disagreement,train_summary,summary}` so the exact
+configuration, GA histories, weights and holdout result are auditable.
+
+## 10. File map
+
+| Path | What |
+|---|---|
+| `src/features.py` | Row-wise builder + numpy transform (mirrored in package) |
+| `src/outliers.py` | Optional extreme-row / IsolationForest training filters |
+| `src/scoring_fast.py` | Confusion-matrix fast score == SDK score |
+| `src/ga.py` | Feature-mask GA + weights/offsets GA + pattern search |
+| `src/models.py` | Member factories + probability alignment |
+| `src/disagreement.py` | OOF disagreement report |
+| `src/config.py` | `TrainConfig` dataclass (all knobs) |
+| `src/train.py` | End-to-end CLI pipeline + package writer |
+| `submission/` | Model package (manifest/model/requirements/artifacts) |
+| `scripts/` | EDA CLI, parquet→CSV for replay |
+| `tests/test_smoke.py` | Unit + synthetic end-to-end tests (incl. replay-style inference) |

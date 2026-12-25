@@ -1,1 +1,8 @@
 venv
+.venv/
+__pycache__/
+*.joblib
+*.zip
+reports/*.json
+reports/*.md
+!reports/.gitkeep

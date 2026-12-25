@@ -126,3 +126,29 @@ Local `ea_sdk/replay.py` is only for your own check: it scores a split of the pu
 
 - [Label definitions](docs/LABELS.md)
 - [Model package specification](docs/MODEL_PACKAGE.md)
+
+---
+
+## Our pipeline (team addition)
+
+Metaheuristic feature engineering + a five-member ensemble
+(LightGBM A/B, RandomForest, logistic regression, LDA), built for the
+Benchmark-2 contract above: **row-wise features only** (rows are
+shuffled, `lookback=1`), winsorization/median imputation fitted on
+training data, a GA over feature masks, a GA over ensemble weights +
+per-class offsets scored on out-of-fold predictions, and a
+model-disagreement report. Full method, validation protocol and
+inference-budget notes: [`docs/METHOD.md`](docs/METHOD.md).
+
+```bash
+git lfs pull
+python3.12 -m venv .venv && .venv/bin/pip install -r requirements-training.txt
+.venv/bin/python scripts/eda.py                                   # EDA -> reports/
+.venv/bin/python -m src.train --data data/data_snappy.parquet --quick   # smoke run
+.venv/bin/python -m src.train --data data/data_snappy.parquet           # full run -> submission/
+.venv/bin/python tests/test_smoke.py                              # unit + e2e tests
+```
+
+The trainable package lives in `submission/` (`manifest.json`,
+`model.py`, `requirements.txt`, `artifacts/bundle.joblib` written by
+training). Zip its *contents* to submit.

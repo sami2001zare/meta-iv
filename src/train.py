@@ -1,0 +1,543 @@
+"""End-to-end training pipeline for Benchmark 2.
+
+Stages (all preprocessing fitted on training sections only):
+  1. Load parquet/csv; README split = first 80% train / last 20% holdout
+     (file order is shuffled; holdout is touched exactly once, at stage 6).
+  2. Row-wise feature builder fitted on train80 (winsorize + median
+     impute + missing indicators + |x| + signed-log + row aggregates +
+     screened interaction pairs).
+  3. Optional extreme-row dropping for *training rows only* (off default).
+  4. GA feature selection (fast LightGBM proxy, internal split of train80),
+     or univariate fallback with --no-ga-features.
+  5. Stratified OOF (3-fold) for every ensemble member on train80;
+     disagreement report; GA weights + class offsets on OOF + pattern search.
+  6. Fit members on train80, evaluate ONCE on the untouched last-20%
+     holdout with ea_sdk.metrics.evaluate (official score definition).
+  7. Refit builder values + members on 100% of the data (structure, mask,
+     weights, offsets frozen from stages 4-5) unless --final-fit train80.
+  8. Write submission package (bundle.joblib) and verify per-row parity
+     and latency through the packaged Model.
+
+Examples:
+  python -m src.train --data data/data_snappy.parquet --out submission
+  python -m src.train --data data/data_snappy.parquet --quick   # smoke run
+  python -m src.train --data data/data_snappy.parquet --eda-only
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import warnings
+
+import joblib
+import numpy as np
+import pandas as pd
+
+warnings.filterwarnings("ignore", message=".*does not have valid feature names.*")
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from ea_sdk.metrics import evaluate as sdk_evaluate  # noqa: E402
+from src.config import TrainConfig  # noqa: E402
+from src.disagreement import disagreement_report, format_markdown  # noqa: E402
+from src.eda import write_eda  # noqa: E402
+from src.features import RowFeatureBuilder  # noqa: E402
+from src.ga import optimize_ensemble_weights, optimize_feature_mask  # noqa: E402
+from src.models import LABELS, make_member, predict_proba_aligned  # noqa: E402
+from src.outliers import extreme_row_mask, fit_robust_z, isolation_row_mask  # noqa: E402
+from src.scoring_fast import (  # noqa: E402
+    combine_probs, fast_score, predict_codes_from_probs, to_codes,
+)
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def stratified_subsample_idx(y, idx, max_n, seed):
+    idx = np.asarray(idx)
+    if max_n is None or len(idx) <= max_n:
+        return idx
+    rng = np.random.default_rng(seed)
+    parts = []
+    per_class = max_n - 2  # leave slack, trim at end
+    for lab in LABELS:
+        sub = idx[y[idx] == lab]
+        take = int(round(per_class * len(sub) / len(idx)))
+        take = min(take, len(sub))
+        parts.append(rng.choice(sub, size=take, replace=False))
+    out = np.concatenate(parts)
+    rng.shuffle(out)
+    return out[:max_n]
+
+
+def load_data(path: Path) -> pd.DataFrame:
+    suffix = path.suffix.lower()
+    if suffix == ".parquet":
+        df = pd.read_parquet(path, dtype_backend="pyarrow", engine="pyarrow")
+        # pyarrow-backed frame -> plain numpy-backed float32 features.
+        out = {}
+        for c in df.columns:
+            if c == "label":
+                out[c] = df[c].to_numpy()
+            else:
+                out[c] = pd.to_numeric(df[c].to_numpy(), errors="coerce").astype(np.float32)
+        df = pd.DataFrame(out)
+    elif suffix in (".csv",):
+        df = pd.read_csv(path)
+    else:
+        raise ValueError(f"Unsupported data suffix: {suffix}")
+    if "label" not in df.columns:
+        raise ValueError("Missing target column 'label'")
+    df = df[df["label"].notna()].copy()
+    df["label"] = df["label"].astype(int)
+    if not set(np.unique(df["label"])) <= set(LABELS):
+        raise ValueError(f"Labels must be subset of {LABELS}, got {np.unique(df['label'])}")
+    return df
+
+
+def fit_member(name, X, y, cfg: TrainConfig, seed_offset=0):
+    """Fit one member; RandomForest trains on a stratified subsample."""
+    if name == "random_forest" and len(y) > cfg.rf_max_rows:
+        idx = stratified_subsample_idx(y, np.arange(len(y)), cfg.rf_max_rows,
+                                       cfg.seed + seed_offset)
+        est = make_member(name, seed=cfg.seed + seed_offset, n_jobs=cfg.n_jobs,
+                          level=cfg.member_level)
+        est.fit(X[idx], y[idx])
+        return est
+    est = make_member(name, seed=cfg.seed + seed_offset, n_jobs=cfg.n_jobs,
+                      level=cfg.member_level)
+    est.fit(X, y)
+    return est
+
+
+def member_class_idx(est):
+    classes = getattr(est, "classes_", None)
+    if classes is None:
+        classes = est[-1].classes_
+    classes = np.asarray(classes)
+    idx = []
+    for lab in LABELS:
+        hits = np.where(classes == lab)[0]
+        idx.append(int(hits[0]) if len(hits) else -1)
+    return idx
+
+
+def _forest_payload(est):
+    """Raw tree arrays for exact, fast manual RandomForest traversal."""
+    classes = np.asarray(est.classes_)
+    trees = []
+    for tree_est in est.estimators_:
+        t = tree_est.tree_
+        values = np.asarray(t.value[:, 0, :], dtype=np.float64)  # (nodes, tree classes)
+        sums = values.sum(axis=1, keepdims=True)
+        values = np.divide(values, sums, out=np.zeros_like(values), where=sums > 0)
+        # expand tree-class columns to the forest's class order
+        full = np.zeros((values.shape[0], len(classes)), dtype=np.float64)
+        tree_classes = np.asarray(tree_est.classes_)
+        # Forest trees store classes as positional codes 0..K-1 into the
+        # forest classes_ order (e.g. [0,1,2] for labels [-1,0,1]); detect
+        # that by checking whether every tree class is a forest label.
+        use_positional = not set(tree_classes.tolist()) <= set(classes.tolist())
+        for tc, lab in enumerate(tree_classes):
+            if use_positional:
+                idx = int(lab)
+                if 0 <= idx < len(classes):
+                    full[:, idx] = values[:, tc]
+            else:
+                hits = np.where(classes == lab)[0]
+                if len(hits):
+                    full[:, hits[0]] = values[:, tc]
+        trees.append((
+            np.asarray(t.children_left, dtype=np.int64),
+            np.asarray(t.children_right, dtype=np.int64),
+            np.asarray(t.feature, dtype=np.int64),
+            np.asarray(t.threshold, dtype=np.float64),
+            full,
+        ))
+    return {"trees": trees, "n_classes": int(len(classes))}
+
+
+def convert_member(name, est):
+    """Bundle representation: (name, kind, payload, class_idx)."""
+    if name in ("lgbm_a", "lgbm_b"):
+        # Booster columns follow sorted-class order == est.classes_ order.
+        return (name, "booster", est.booster_, member_class_idx(est))
+    if name == "random_forest":
+        return (name, "forest", _forest_payload(est), member_class_idx(est))
+    return (name, "sklearn", est, member_class_idx(est))
+
+
+def build_bundle(columns, builder, selected_idx, fitted_members, weights,
+                 offsets, fallback_label):
+    members = [convert_member(name, est) for name, est in fitted_members]
+    return {
+        "columns": list(columns),
+        "feature_params": builder.params_,
+        "selected_idx": np.asarray(selected_idx, dtype=np.int64),
+        "members": members,
+        "weights": np.asarray(weights, dtype=np.float64),
+        "offsets": np.asarray(offsets, dtype=np.float64),
+        "fallback_label": int(fallback_label),
+        "labels": list(LABELS),
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--data", type=Path, default=ROOT / "data/data_snappy.parquet")
+    ap.add_argument("--out", type=Path, default=ROOT / "submission")
+    ap.add_argument("--reports", type=Path, default=ROOT / "reports")
+    ap.add_argument("--quick", action="store_true", help="tiny configs for smoke runs")
+    ap.add_argument("--eda-only", action="store_true")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--n-jobs", type=int, default=2)
+    ap.add_argument("--final-fit", choices=["full", "train80"], default="full")
+    ap.add_argument("--no-ga-features", action="store_true")
+    ap.add_argument("--no-ga-weights", action="store_true")
+    ap.add_argument("--drop-extreme-rows", action="store_true")
+    ap.add_argument("--isolation-filter", action="store_true")
+    ap.add_argument("--members", type=str, default="",
+                    help="comma list subset of lgbm_a,lgbm_b,random_forest,logreg,lda")
+    args = ap.parse_args()
+
+    cfg = TrainConfig(seed=args.seed, n_jobs=args.n_jobs, final_fit=args.final_fit)
+    cfg.skip_ga_features = args.no_ga_features
+    cfg.skip_ga_weights = args.no_ga_weights
+    cfg.drop_extreme_rows = args.drop_extreme_rows
+    cfg.isolation_filter = args.isolation_filter
+    if args.members:
+        cfg.members = tuple(m.strip() for m in args.members.split(",") if m.strip())
+    if args.quick:
+        cfg.apply_quick()
+    t_start = time.time()
+    args.reports.mkdir(parents=True, exist_ok=True)
+    summary = {"config": vars(cfg), "members": list(cfg.members)}
+
+    # ---------------- Stage 1: load + README split ----------------
+    log(f"Loading {args.data}")
+    df = load_data(args.data)
+    columns = [c for c in df.columns if c != "label"]
+    y_all = df["label"].to_numpy(dtype=int)
+    X_all_raw = df[columns].to_numpy(dtype=np.float32)
+    log(f"Loaded shape={df.shape}, class counts={ {int(k): int(v) for k, v in zip(*np.unique(y_all, return_counts=True))} }")
+
+    if args.eda_only:
+        summ = write_eda(df, args.reports / "eda.json")
+        log(f"EDA written: {summ['n_rows']} rows, {summ['n_features']} features")
+        return
+
+    n = len(df)
+    val_start = int(n * (1 - cfg.val_frac))
+    tr_idx = np.arange(val_start)
+    ho_idx = np.arange(val_start, n)
+    y_tr, y_ho = y_all[tr_idx], y_all[ho_idx]
+    log(f"train80={len(tr_idx)} rows, holdout(last 20%)={len(ho_idx)} rows (untouched until stage 6)")
+
+    # ---------------- Stage 2: feature builder on train80 ----------------
+    log("Fitting row-wise feature builder on train80 ...")
+    builder = RowFeatureBuilder(
+        clip_lo_q=cfg.clip_lo_q, clip_hi_q=cfg.clip_hi_q,
+        skew_threshold=cfg.skew_threshold,
+        use_missing_indicators=cfg.use_missing_indicators,
+        use_abs=cfg.use_abs, use_signed_log=cfg.use_signed_log,
+        use_squares=cfg.use_squares, use_row_aggs=cfg.use_row_aggs,
+        use_interactions=cfg.use_interactions,
+        n_interaction_pairs=cfg.n_interaction_pairs,
+        pair_screen_rows=cfg.pair_screen_rows, seed=cfg.seed,
+    )
+    builder.fit(X_all_raw[tr_idx], y_tr, feature_names=columns)
+    cand_names = builder.feature_names()
+    X_tr_cand = builder.transform(X_all_raw[tr_idx])
+    log(f"Candidate features: {X_tr_cand.shape[1]} "
+        f"(missing={builder.params_['missing_cols'].__len__()} cols, "
+        f"skewed={len(builder.params_['skewed_cols'])}, "
+        f"pairs={len(builder.params_['pairs'])})")
+    assert X_tr_cand.shape[1] == len(cand_names)
+
+    # ---------------- Stage 3: optional training-row outlier removal ----
+    keep_tr = np.ones(len(tr_idx), dtype=bool)
+    if cfg.drop_extreme_rows:
+        med, iqr = fit_robust_z(X_all_raw[tr_idx])
+        keep_tr &= ~extreme_row_mask(X_all_raw[tr_idx], med, iqr, cfg.extreme_z)
+    if cfg.isolation_filter:
+        keep_tr &= ~isolation_row_mask(X_all_raw[tr_idx], X_all_raw[tr_idx],
+                                       seed=cfg.seed,
+                                       contamination=cfg.isolation_contamination)
+    if not keep_tr.all():
+        dropped_by_class = {
+            str(int(lab)): int((~keep_tr & (y_tr == lab)).sum()) for lab in LABELS
+        }
+        log(f"WARNING outlier filter dropped {(~keep_tr).sum()} train rows "
+            f"by class {dropped_by_class}; holdout is never filtered")
+        summary["dropped_train_rows_by_class"] = dropped_by_class
+    # apply to training views from here on
+    X_tr_cand = X_tr_cand[keep_tr]
+    y_tr_fit = y_tr[keep_tr]
+    tr_fit_idx = tr_idx[keep_tr]
+    log(f"Training rows after optional outlier filter: {len(y_tr_fit)}")
+
+    # ---------------- Stage 4: GA feature selection ----------------------
+    if cfg.skip_ga_features:
+        selected_idx = np.arange(X_tr_cand.shape[1])
+        summary["feature_selection"] = "all candidates (--no-ga-features)"
+        log("Skipping GA feature selection: keeping all candidates")
+    else:
+        log("GA feature selection (fast LightGBM proxy, internal split of train80) ...")
+        rng = np.random.default_rng(cfg.seed)
+        perm_by_class = []
+        ga_val_parts = []
+        for lab in LABELS:
+            sub = np.where(y_tr_fit == lab)[0]
+            rng.shuffle(sub)
+            cut = int(0.8 * len(sub))
+            perm_by_class.append(sub[:cut])
+            ga_val_parts.append(sub[cut:])
+        ga_tr_pos = np.concatenate(perm_by_class)
+        ga_va_pos = np.concatenate(ga_val_parts)
+        ga_tr_pos = stratified_subsample_idx(y_tr_fit, ga_tr_pos,
+                                             cfg.ga_eval_train_rows, cfg.seed)
+        ga_va_pos = stratified_subsample_idx(y_tr_fit, ga_va_pos,
+                                             cfg.ga_eval_val_rows, cfg.seed + 1)
+        y_ga_va = y_tr_fit[ga_va_pos]
+        y_ga_va_code = to_codes(y_ga_va)
+
+        def ga_fitness(mask):
+            est = make_member("lgbm_a", seed=cfg.seed, n_jobs=cfg.n_jobs, level="fast")
+            est.fit(X_tr_cand[ga_tr_pos][:, mask], y_tr_fit[ga_tr_pos])
+            proba = predict_proba_aligned(est, X_tr_cand[ga_va_pos][:, mask])
+            pred_code = np.argmax(proba, axis=1)
+            sc = fast_score(y_ga_va, np.array(LABELS)[pred_code])["score"]
+            return sc - 1e-5 * int(mask.sum())  # tiny parsimony pressure
+
+        mask, ga_fit, ga_hist = optimize_feature_mask(
+            ga_fitness, X_tr_cand.shape[1], seed=cfg.seed,
+            pop_size=cfg.ga_feature_pop, generations=cfg.ga_feature_gens,
+            min_features=min(cfg.ga_min_features, X_tr_cand.shape[1]))
+        selected_idx = np.where(mask)[0]
+        summary["feature_selection"] = {
+            "method": "GA binary mask, fast-LGBM proxy fitness",
+            "ga_best_fitness": ga_fit,
+            "ga_history_best": ga_hist,
+            "n_candidates": int(X_tr_cand.shape[1]),
+            "n_selected": int(len(selected_idx)),
+            "selected_names": [cand_names[i] for i in selected_idx],
+        }
+        log(f"GA selected {len(selected_idx)}/{X_tr_cand.shape[1]} features "
+            f"(proxy fitness {ga_fit:.4f})")
+    X_tr = X_tr_cand[:, selected_idx]
+    del X_tr_cand
+    log(f"Selected feature matrix (train80): {X_tr.shape}")
+
+    # ---------------- Stage 5: OOF + disagreement + GA weights -----------
+    from sklearn.model_selection import StratifiedKFold
+    log(f"Generating {cfg.oof_splits}-fold OOF probabilities for {list(cfg.members)} ...")
+    oof_probs = {name: np.zeros((len(y_tr_fit), 3)) for name in cfg.members}
+    skf = StratifiedKFold(n_splits=cfg.oof_splits, shuffle=True, random_state=cfg.seed)
+    for fold, (f_tr, f_va) in enumerate(skf.split(X_tr, y_tr_fit)):
+        for name in cfg.members:
+            t0 = time.time()
+            est = fit_member(name, X_tr[f_tr], y_tr_fit[f_tr], cfg, seed_offset=fold)
+            oof_probs[name][f_va] = predict_proba_aligned(est, X_tr[f_va])
+            log(f"  fold {fold} {name}: {time.time()-t0:.1f}s")
+
+    if cfg.skip_ga_weights:
+        weights = np.full(len(cfg.members), 1.0 / len(cfg.members))
+        offsets = np.zeros(3)
+    else:
+        log("GA optimization of ensemble weights + class offsets on OOF ...")
+        opt = optimize_ensemble_weights(
+            to_codes(y_tr_fit), [oof_probs[k] for k in cfg.members],
+            seed=cfg.seed, pop_size=cfg.ga_weight_pop,
+            generations=cfg.ga_weight_gens, refine=True)
+        weights, offsets = opt["weights"], opt["offsets"]
+        summary["ga_weights"] = {
+            "oof_score": opt["oof_score"], "history": opt["history"],
+            "weights": {k: float(w) for k, w in zip(cfg.members, weights)},
+            "offsets": [float(x) for x in offsets],
+        }
+        log(f"OOF ensemble score={opt['oof_score']:.4f} weights="
+            f"{ {k: round(float(w),3) for k,w in zip(cfg.members, weights)} } "
+            f"offsets={np.round(offsets,3).tolist()}")
+
+    dis = disagreement_report(oof_probs, y_tr_fit, weights=weights, offsets=offsets)
+    (args.reports / "disagreement.json").write_text(json.dumps(dis, indent=2))
+    (args.reports / "disagreement.md").write_text(format_markdown(dis))
+    summary["disagreement"] = dis
+    log(f"Disagreement: mean pairwise={dis['mean_pairwise_disagreement']:.3f}, "
+        f"unanimous={dis['unanimous_fraction']:.3f}, "
+        f"oracle score={dis['oracle_any_member_correct']['score']:.4f}, "
+        f"ensemble={dis.get('ensemble',{}).get('score', float('nan')):.4f} "
+        f"vs best member={dis['best_member_score']:.4f}")
+
+    # ---------------- Stage 6: single untouched-holdout check ------------
+    log("Fitting members on train80 and evaluating ONCE on last-20% holdout ...")
+    fitted80 = []
+    ho_probs = {}
+    X_ho_cand = builder.transform(X_all_raw[ho_idx])
+    X_ho = X_ho_cand[:, selected_idx]
+    del X_ho_cand
+    for name in cfg.members:
+        t0 = time.time()
+        est = fit_member(name, X_tr, y_tr_fit, cfg, seed_offset=99)
+        fitted80.append((name, est))
+        ho_probs[name] = predict_proba_aligned(est, X_ho)
+        log(f"  fit {name} on train80: {time.time()-t0:.1f}s")
+    ens_ho_probs = combine_probs([ho_probs[k] for k in cfg.members], weights)
+    ens_ho_pred = np.array(LABELS)[predict_codes_from_probs(ens_ho_probs, offsets)]
+    holdout_eval = sdk_evaluate(y_ho, ens_ho_pred)
+    per_member_ho = {
+        k: sdk_evaluate(y_ho, np.array(LABELS)[np.argmax(v, axis=1)])["score"]
+        for k, v in ho_probs.items()
+    }
+    const_eval = sdk_evaluate(y_ho, np.full(len(y_ho), 0))
+    summary["holdout_last20"] = {
+        "ensemble_train80fit": holdout_eval,
+        "per_member_scores": per_member_ho,
+        "constant0_baseline_score": const_eval["score"],
+    }
+    log(f"HOLDOUT ensemble score={holdout_eval['score']:.4f} "
+        f"AUC={holdout_eval['auc']:.4f} MacroF1={holdout_eval['macro_f1']:.4f} "
+        f"MCC={holdout_eval['mcc']:.4f} | constant-0 score={const_eval['score']:.4f}")
+    log(f"HOLDOUT per-member scores: {per_member_ho}")
+
+    # ---------------- Stage 7: final fit ---------------------------------
+    fallback_label = int(pd.Series(y_all).mode().iloc[0])
+    if cfg.final_fit == "full":
+        log("Refitting builder values + members on 100% of data "
+            "(structure/mask/weights/offsets frozen) ...")
+        builder_final = RowFeatureBuilder(seed=cfg.seed,
+                                          clip_lo_q=cfg.clip_lo_q, clip_hi_q=cfg.clip_hi_q)
+        builder_final.params_ = dict(builder.params_)
+        builder_final.refit_values_only(X_all_raw)
+        X_full = builder_final.transform(X_all_raw)[:, selected_idx]
+        y_full = y_all
+        if cfg.drop_extreme_rows or cfg.isolation_filter:
+            keep = np.ones(len(y_full), dtype=bool)
+            if cfg.drop_extreme_rows:
+                med, iqr = fit_robust_z(X_all_raw)
+                keep &= ~extreme_row_mask(X_all_raw, med, iqr, cfg.extreme_z)
+            if cfg.isolation_filter:
+                keep &= ~isolation_row_mask(X_all_raw, X_all_raw, seed=cfg.seed,
+                                            contamination=cfg.isolation_contamination)
+            X_full, y_full = X_full[keep], y_full[keep]
+            log(f"Full-fit rows after outlier filter: {len(y_full)}")
+        fitted_final = []
+        for name in cfg.members:
+            t0 = time.time()
+            est = fit_member(name, X_full, y_full, cfg, seed_offset=7)
+            fitted_final.append((name, est))
+            log(f"  full-fit {name}: {time.time()-t0:.1f}s")
+        bundle_builder = builder_final
+        del X_full
+    else:
+        log("Final fit = train80 members (holdout rows excluded).")
+        fitted_final = fitted80
+        bundle_builder = builder
+
+    # ---------------- Stage 8: write package + verify --------------------
+    out = Path(args.out)
+    artifacts = out / "artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    template = ROOT / "submission"
+    for fname in ("model.py", "manifest.json", "requirements.txt"):
+        src_f = template / fname
+        dst_f = out / fname
+        if src_f.resolve() != dst_f.resolve():
+            shutil.copyfile(src_f, dst_f)
+    # Prune (near-)zero-weight members from the package: no latency/size
+    # cost for members the GA effectively switched off.  Renormalize.
+    weights_arr = np.asarray(weights, dtype=np.float64)
+    keep_mask = weights_arr >= 0.005
+    if keep_mask.sum() == 0:
+        keep_mask[np.argmax(weights_arr)] = True
+    if not keep_mask.all():
+        pruned = [cfg.members[i] for i in range(len(cfg.members)) if not keep_mask[i]]
+        log(f"Pruning near-zero-weight members from package: {pruned}")
+        summary["pruned_members"] = pruned
+        fitted_final = [m for m, k in zip(fitted_final, keep_mask) if k]
+        weights = weights_arr[keep_mask]
+        weights = weights / weights.sum()
+    bundle = build_bundle(columns, bundle_builder, selected_idx, fitted_final,
+                          weights, offsets, fallback_label)
+    bundle_path = artifacts / "bundle.joblib"
+    joblib.dump(bundle, bundle_path, compress=3)
+    size_mb = bundle_path.stat().st_size / 1e6
+    log(f"Package written to {out} (bundle {size_mb:.1f} MB)")
+
+    # Per-row parity + latency through the packaged Model.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("submission_model_check", out / "model.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    pkg_model = mod.Model(str(artifacts))
+    pkg_model.reset(cfg.seed)
+    check_n = min(200, len(ho_idx))
+    # In-memory reference for the same rows with the FINAL fitted members.
+    ref_X = bundle_builder.transform(X_all_raw[ho_idx[:check_n]])[:, selected_idx]
+    ref_probs = combine_probs(
+        [predict_proba_aligned(est, ref_X) for _, est in fitted_final], weights)
+    ref_pred = np.array(LABELS)[predict_codes_from_probs(ref_probs, offsets)]
+    t0 = time.time()
+    pkg_pred = []
+    for i in range(check_n):
+        window = df[columns].iloc[ho_idx[i]:ho_idx[i] + 1].copy(deep=True).reset_index(drop=True)
+        pkg_pred.append(pkg_model.update(window, i))
+    latency_ms = (time.time() - t0) / check_n * 1000.0
+    parity = float(np.mean(np.array(pkg_pred) == ref_pred))
+    summary["package_check"] = {
+        "n_checked_rows": int(check_n),
+        "label_parity_vs_inmemory": parity,
+        "mean_latency_ms_per_row": latency_ms,
+        "bundle_size_mb": size_mb,
+        "estimated_52908_row_latency_s": latency_ms * 52908 / 1000.0,
+    }
+    log(f"Package parity={parity:.3f} on {check_n} rows, "
+        f"latency={latency_ms:.1f} ms/row "
+        f"(~{latency_ms * 52908 / 1000:.0f}s for 52,908 hidden rows)")
+
+    summary["total_seconds"] = time.time() - t_start
+    (args.reports / "train_summary.json").write_text(json.dumps(summary, indent=2, default=str))
+    write_run_report(args.reports / "summary.md", summary)
+    log(f"Done in {summary['total_seconds']:.0f}s. Reports in {args.reports}")
+
+
+def write_run_report(path, summary):
+    ho = summary.get("holdout_last20", {})
+    ev = ho.get("ensemble_train80fit", {})
+    lines = [
+        "# Training run summary", "",
+        f"- Members: {summary.get('members')}",
+        f"- Feature selection: {json.dumps(summary.get('feature_selection', {}))[:400]}",
+        f"- Final fit: {summary.get('config', {}).get('final_fit')}",
+        "",
+        "## Untouched holdout (last 20% of file, train80-fit members)",
+        "",
+        f"- Ensemble score={ev.get('score')} AUC={ev.get('auc')} "
+        f"Macro-F1={ev.get('macro_f1')} MCC={ev.get('mcc')}",
+        f"- Constant-0 baseline score={ho.get('constant0_baseline_score')}",
+        f"- Per-member scores: {ho.get('per_member_scores')}",
+        "",
+        "## Package check",
+        "",
+        f"```json\n{json.dumps(summary.get('package_check', {}), indent=2)}\n```",
+        "",
+        "See `disagreement.md` for OOF disagreement analysis and "
+        "`train_summary.json` for full detail (GA histories, weights, offsets).",
+        "",
+        "> Local holdout numbers are NOT leaderboard scores: rows are shuffled "
+        "with overlapping label horizons, and the hidden test is a separate "
+        "time period (Benchmark 2 README).",
+    ]
+    Path(path).write_text("\n".join(lines) + "\n")
+
+
+if __name__ == "__main__":
+    main()
