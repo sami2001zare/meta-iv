@@ -36,6 +36,7 @@ class TrainConfig:
     skip_ga_features: bool = False
     ga_feature_pop: int = 14
     ga_feature_gens: int = 14
+    ga_parsimony: float = 2e-5  # subtract per selected feature in proxy fitness
     ga_eval_train_rows: int = 50_000
     ga_eval_val_rows: int = 20_000
     ga_min_features: int = 20
@@ -70,6 +71,9 @@ class TrainConfig:
             self.rf_max_rows = 300_000
             self.ga_eval_train_rows = 100_000
             self.ga_eval_val_rows = 30_000
+            self.ga_feature_pop = 20      # larger mask population: less premature convergence
+            self.ga_feature_gens = 20
+            self.ga_parsimony = 2e-5
             self.oof_splits = 5
         return self
 
@@ -77,6 +81,7 @@ class TrainConfig:
         self.quick = True
         self.ga_feature_pop = 8
         self.ga_feature_gens = 5
+        self.ga_parsimony = 2e-5
         self.ga_eval_train_rows = 20_000
         self.ga_eval_val_rows = 8_000
         self.oof_splits = 2

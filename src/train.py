@@ -52,7 +52,7 @@ from src.config import TrainConfig  # noqa: E402
 from src.disagreement import disagreement_report, format_markdown  # noqa: E402
 from src.eda import write_eda  # noqa: E402
 from src.features import RowFeatureBuilder  # noqa: E402
-from src.ga import optimize_ensemble_weights, optimize_feature_mask  # noqa: E402
+from src.ga import FEATURE_GA_VERSION, optimize_ensemble_weights, optimize_feature_mask  # noqa: E402
 from src.models import LABELS, make_member, predict_proba_aligned  # noqa: E402
 from src.naming import (  # noqa: E402
     append_run_registry, ensure_catboost_requirement, fingerprint_of,
@@ -237,6 +237,12 @@ def main():
     ap.add_argument("--n-jobs", type=int, default=2)
     ap.add_argument("--final-fit", choices=["full", "train80"], default="full")
     ap.add_argument("--no-ga-features", action="store_true")
+    ap.add_argument("--ga-feature-pop", type=int, default=None,
+                    help="feature-GA population size (default: preset-dependent)")
+    ap.add_argument("--ga-feature-gens", type=int, default=None,
+                    help="feature-GA generations (default: preset-dependent)")
+    ap.add_argument("--ga-parsimony", type=float, default=None,
+                    help="proxy-fitness penalty per selected feature")
     ap.add_argument("--no-ga-weights", action="store_true")
     ap.add_argument("--drop-extreme-rows", action="store_true")
     ap.add_argument("--isolation-filter", action="store_true")
@@ -263,6 +269,12 @@ def main():
         cfg.members = tuple(m.strip() for m in args.members.split(",") if m.strip())
     if args.quick:
         cfg.apply_quick()
+    if args.ga_feature_pop is not None:
+        cfg.ga_feature_pop = int(args.ga_feature_pop)
+    if args.ga_feature_gens is not None:
+        cfg.ga_feature_gens = int(args.ga_feature_gens)
+    if args.ga_parsimony is not None:
+        cfg.ga_parsimony = float(args.ga_parsimony)
     t_start = time.time()
     args.reports.mkdir(parents=True, exist_ok=True)
     summary = {"config": vars(cfg), "members": list(cfg.members)}
@@ -365,7 +377,7 @@ def main():
             proba = predict_proba_aligned(est, X_ga_va_full[:, mask])
             pred_code = np.argmax(proba, axis=1)
             sc = fast_score(y_ga_va, np.array(LABELS)[pred_code])["score"]
-            return sc - 1e-5 * int(mask.sum())  # tiny parsimony pressure
+            return sc - cfg.ga_parsimony * int(mask.sum())  # parsimony pressure
 
         mask, ga_fit, ga_hist = optimize_feature_mask(
             ga_fitness, X_tr_cand.shape[1], seed=cfg.seed,
@@ -373,9 +385,13 @@ def main():
             min_features=min(cfg.ga_min_features, X_tr_cand.shape[1]))
         selected_idx = np.where(mask)[0]
         summary["feature_selection"] = {
-            "method": "GA binary mask, fast-LGBM proxy fitness",
+            "method": f"GA binary mask ({FEATURE_GA_VERSION}), fast-LGBM proxy fitness",
             "ga_best_fitness": ga_fit,
             "ga_history_best": ga_hist,
+            "ga_population": cfg.ga_feature_pop,
+            "ga_generations": cfg.ga_feature_gens,
+            "ga_parsimony": cfg.ga_parsimony,
+            "ga_algorithm": FEATURE_GA_VERSION,
             "n_candidates": int(X_tr_cand.shape[1]),
             "n_selected": int(len(selected_idx)),
             "selected_names": [cand_names[i] for i in selected_idx],

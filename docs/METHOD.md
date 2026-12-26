@@ -102,12 +102,23 @@ Two GAs (`src/ga.py`, seeded, numpy-only), both maximizing the official
 hard-label score `0.5·AUC + 0.5·Macro-F1` (fast confusion-matrix
 equivalent, verified to match `ea_sdk.metrics.evaluate` to 1e-9):
 
-1. **Feature-selection GA** — binary mask over candidate columns.
+1. **Feature-selection GA (v2)** — binary mask over candidate columns.
    Fitness: fast LightGBM (180 trees) trained on a ≤50k-row subsample
    of an internal split of the training 80%, scored on its internal
-   validation part, minus a tiny parsimony penalty (1e-5/feature).
-   The all-features mask is seeded in generation 0, so the GA never
-   ends worse than "keep everything" on its own fitness.
+   validation part, minus a parsimony penalty
+   (`ga_parsimony`, default 2e-5/feature). The all-features mask is
+   seeded in generation 0, so the GA never ends worse than "keep
+   everything" on its own fitness. To avoid premature convergence on
+   a few hundred binary genes (a flat best curve with ~85% of features
+   kept was observed with the v1 settings), v2 seeds masks at several
+   densities, uses tournament size 2 and 1% mutation, caches fitness
+   by mask, logs the unique-mask count per generation, and injects
+   restart immigrants (incumbent perturbations + fresh sparse/dense
+   masks) after 4 non-improving generations. The workstation preset
+   raises the budget to pop=20/gens=20; `--ga-feature-pop`,
+   `--ga-feature-gens` and `--ga-parsimony` override it. The GA
+   fingerprint includes the algorithm version, so old v1 checkpoints
+   are recomputed automatically on the next step-3 run.
 2. **Ensemble-weight + class-offset GA** — genes decode to simplex
    ensemble weights and log-offsets for classes {0, 1} (class −1 fixed
    at 0; only relative offsets matter). Fitness: score of the combined

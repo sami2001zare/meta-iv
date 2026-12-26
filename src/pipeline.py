@@ -56,7 +56,7 @@ from src.combiner import (  # noqa: E402
 from src.config import TrainConfig  # noqa: E402
 from src.disagreement import disagreement_report, format_markdown  # noqa: E402
 from src.features import RowFeatureBuilder  # noqa: E402
-from src.ga import optimize_ensemble_weights, optimize_feature_mask  # noqa: E402
+from src.ga import FEATURE_GA_VERSION, optimize_ensemble_weights, optimize_feature_mask  # noqa: E402
 from src.models import LABELS, make_member, predict_proba_aligned  # noqa: E402
 from src.naming import (  # noqa: E402
     append_run_registry, ensure_catboost_requirement, fingerprint_of,
@@ -97,6 +97,13 @@ def build_cfg(args) -> TrainConfig:
         cfg.members = tuple(m.strip() for m in members.split(",") if m.strip())
     if getattr(args, "quick", False):
         cfg.apply_quick()
+    # Explicit GA budget overrides preset/quick (also fingerprint inputs).
+    if getattr(args, "ga_feature_pop", None) is not None:
+        cfg.ga_feature_pop = int(args.ga_feature_pop)
+    if getattr(args, "ga_feature_gens", None) is not None:
+        cfg.ga_feature_gens = int(args.ga_feature_gens)
+    if getattr(args, "ga_parsimony", None) is not None:
+        cfg.ga_parsimony = float(args.ga_parsimony)
     return cfg
 
 
@@ -112,6 +119,12 @@ def add_common_arguments(parser):
     parser.add_argument("--members", type=str, default="",
                         help="comma list subset of ensemble members")
     parser.add_argument("--no-ga-features", action="store_true")
+    parser.add_argument("--ga-feature-pop", type=int, default=None,
+                        help="feature-GA population size (default: preset-dependent)")
+    parser.add_argument("--ga-feature-gens", type=int, default=None,
+                        help="feature-GA generations (default: preset-dependent)")
+    parser.add_argument("--ga-parsimony", type=float, default=None,
+                        help="proxy-fitness penalty per selected feature")
     parser.add_argument("--no-ga-weights", action="store_true")
     parser.add_argument("--drop-extreme-rows", action="store_true")
     parser.add_argument("--isolation-filter", action="store_true")
@@ -293,6 +306,7 @@ def _ga_fingerprint(meta_fp, cfg) -> str:
     return _hash_obj({
         "meta": meta_fp, "skip": cfg.skip_ga_features,
         "pop": cfg.ga_feature_pop, "gens": cfg.ga_feature_gens,
+        "parsimony": cfg.ga_parsimony, "algorithm": FEATURE_GA_VERSION,
         "eval_train_rows": cfg.ga_eval_train_rows,
         "eval_val_rows": cfg.ga_eval_val_rows,
         "min_features": cfg.ga_min_features, "seed": cfg.seed,
@@ -351,7 +365,7 @@ def stage_select(args) -> dict:
             est.fit(X_ga_tr[:, mask], y_ga_tr)
             proba = predict_proba_aligned(est, X_ga_va[:, mask])
             pred = np.array(LABELS)[np.argmax(proba, axis=1)]
-            return fast_score(y_ga_va, pred)["score"] - 1e-5 * int(mask.sum())
+            return fast_score(y_ga_va, pred)["score"] - cfg.ga_parsimony * int(mask.sum())
 
         mask, ga_fit, ga_hist = optimize_feature_mask(
             fitness, X_cand.shape[1], seed=cfg.seed,
@@ -360,8 +374,10 @@ def stage_select(args) -> dict:
         selected_idx = np.where(mask)[0]
         sel = {
             "meta_fingerprint": meta["fingerprint"], "ga_fingerprint": ga_fp,
-            "method": "GA binary mask, fast-LGBM proxy fitness",
+            "method": f"GA binary mask ({FEATURE_GA_VERSION}), fast-LGBM proxy fitness",
             "ga_best_fitness": ga_fit, "ga_history_best": ga_hist,
+            "ga_population": cfg.ga_feature_pop, "ga_generations": cfg.ga_feature_gens,
+            "ga_parsimony": cfg.ga_parsimony, "ga_algorithm": FEATURE_GA_VERSION,
             "n_candidates": int(X_cand.shape[1]),
             "selected_idx": [int(i) for i in selected_idx],
             "selected_names": [cand_names[i] for i in selected_idx],

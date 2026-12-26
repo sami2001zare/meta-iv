@@ -30,31 +30,73 @@ def _tournament(rng, fitness, size=3):
     return idx[np.argmax(fitness[idx])]
 
 
+def _unique_count(pop):
+    return int(len(np.unique(np.round(np.asarray(pop, dtype=np.float64), 10), axis=0)))
+
+
 def _run_ga(fitness_fn, dim, *, pop_size, generations, seed, mutate, init_pop=None,
-            elite=2, log_prefix="GA"):
+            elite=2, log_prefix="GA", tournament_size=3, stagnation_limit=None,
+            immigrant_fn=None, log_unique=False):
     rng = np.random.default_rng(seed)
     if init_pop is None:
         pop = rng.random((pop_size, dim))
     else:
         pop = np.array(init_pop, dtype=np.float64)
         pop_size = pop.shape[0]
-    fitness = np.array([fitness_fn(ind) for ind in pop])
+    fitness = np.array([fitness_fn(ind) for ind in pop], dtype=np.float64)
     history = [float(fitness.max())]
-    print(f"[{log_prefix}] gen 0 best={history[-1]:.5f}", flush=True)
+    suffix = f" uniq={_unique_count(pop)}/{pop_size}" if log_unique else ""
+    print(f"[{log_prefix}] gen 0 best={history[-1]:.5f}{suffix}", flush=True)
+    stagnation = 0
     for gen in range(1, generations + 1):
         order = np.argsort(fitness)[::-1]
         new_pop = [pop[i].copy() for i in order[:elite]]
         while len(new_pop) < pop_size:
-            p1 = pop[_tournament(rng, fitness)]
-            p2 = pop[_tournament(rng, fitness)]
+            p1 = pop[_tournament(rng, fitness, size=tournament_size)]
+            p2 = pop[_tournament(rng, fitness, size=tournament_size)]
             mask = rng.random(dim) < 0.5
             child = np.where(mask, p1, p2)
             child = mutate(rng, child)
             new_pop.append(child)
         pop = np.vstack(new_pop)
-        fitness = np.array([fitness_fn(ind) for ind in pop])
-        history.append(float(fitness.max()))
-        print(f"[{log_prefix}] gen {gen} best={history[-1]:.5f}", flush=True)
+        fitness = np.array([fitness_fn(ind) for ind in pop], dtype=np.float64)
+
+        gen_best = float(fitness.max())
+        if gen_best > history[-1] + 1e-12:
+            stagnation = 0
+        else:
+            stagnation += 1
+
+        restarted = False
+        if (immigrant_fn is not None and stagnation_limit is not None
+                and stagnation >= stagnation_limit and gen < generations):
+            best_i = int(np.argmax(fitness))
+            immigrants = np.asarray(
+                immigrant_fn(rng, pop, fitness, pop[best_i]), dtype=np.float64)
+            if immigrants.ndim == 1:
+                immigrants = immigrants[None, :]
+            if len(immigrants):
+                # Replace the worst non-elite individuals.  Immigrants are
+                # evaluated immediately (and, for feature masks, usually hit
+                # the fitness cache if they duplicate an earlier mask).
+                ranked = np.argsort(fitness)[::-1]
+                replace_idx = ranked[elite:elite + len(immigrants)]
+                if len(replace_idx) < len(immigrants):
+                    replace_idx = ranked[-len(immigrants):]
+                m = int(min(len(replace_idx), len(immigrants)))
+                replace_idx = replace_idx[:m]
+                immigrants = immigrants[:m]
+                pop[replace_idx] = immigrants
+                fitness[replace_idx] = [fitness_fn(ind) for ind in immigrants]
+                gen_best = float(fitness.max())
+                restarted = True
+                stagnation = 0
+
+        history.append(gen_best)
+        suffix = f" uniq={_unique_count(pop)}/{pop_size}" if log_unique else ""
+        if restarted:
+            suffix += " restart-injected"
+        print(f"[{log_prefix}] gen {gen} best={gen_best:.5f}{suffix}", flush=True)
     best_i = int(np.argmax(fitness))
     return pop[best_i], float(fitness[best_i]), history
 
@@ -62,34 +104,94 @@ def _run_ga(fitness_fn, dim, *, pop_size, generations, seed, mutate, init_pop=No
 # ----------------------------------------------------------------------
 # 1) Feature-mask GA
 # ----------------------------------------------------------------------
+FEATURE_GA_VERSION = "v2-diversity-restart-cache"
+
+
 def optimize_feature_mask(fitness_fn, n_features, *, seed=42, pop_size=14,
-                          generations=14, init_keep_prob=0.75, min_features=10):
+                          generations=14, init_keep_prob=0.75, min_features=10,
+                          mutation_rate=0.01, stagnation_limit=4,
+                          tournament_size=2):
+    """Binary feature-mask GA with diversity safeguards.
+
+    The previous version used a small population, tournament size 3,
+    uniform-density initial masks and no stagnation handling; on a few
+    hundred candidate features it could converge to a dense local optimum
+    very quickly (best fitness flat for many generations).  This version:
+
+    * seeds initial masks at several densities (dense *and* sparse);
+    * uses gentler tournament selection and lower per-gene mutation;
+    * caches fitness by mask, so cloned/elite masks are not refit;
+    * injects immigrants after ``stagnation_limit`` non-improving
+      generations: perturbations of the incumbent at several flip rates
+      plus fresh sparse/dense random masks;
+    * logs the number of unique masks each generation so premature
+      convergence is visible instead of inferred from a flat best curve.
+    """
     rng = np.random.default_rng(seed + 777)
-    dim = n_features
-    init = (rng.random((pop_size, dim)) < init_keep_prob).astype(np.float64)
-    init[0] = 1.0  # all-features baseline candidate
+    dim = int(n_features)
+    pop_size = int(pop_size)
+    generations = int(generations)
+    min_features = int(max(0, min(min_features, dim)))
+
+    keep_cycle = np.array([1.0, 0.90, 0.80, 0.65, 0.50, 0.35, 0.25,
+                           float(init_keep_prob)], dtype=np.float64)
+    keep_cycle = np.clip(keep_cycle, 0.01, 1.0)
+    init = np.vstack([
+        (rng.random(dim) < keep_cycle[(i + 1) % len(keep_cycle)]).astype(np.float64)
+        for i in range(pop_size)
+    ]) if pop_size else np.empty((0, dim), dtype=np.float64)
+    if pop_size:
+        init[0] = 1.0  # all-features baseline candidate
+
+    cache = {}
 
     def mutate(r, child):
-        flips = r.random(child.shape) < 0.02
+        flips = r.random(child.shape) < float(mutation_rate)
         child = child.copy()
         child[flips] = 1.0 - child[flips]
         return child
 
     def wrapped(genes):
-        mask = genes > 0.5
-        if mask.sum() < min_features:  # repair degenerate masks
+        mask = np.asarray(genes > 0.5)
+        if int(mask.sum()) < min_features:  # repair degenerate masks
             off = np.where(~mask)[0]
             r = np.random.default_rng(int(rng.integers(1 << 30)))
             add = r.choice(off, size=min_features - int(mask.sum()), replace=False)
             mask[add] = True
-        return fitness_fn(mask)
+        key = np.packbits(mask).tobytes()
+        if key not in cache:
+            cache[key] = float(fitness_fn(mask.copy()))
+        return cache[key]
+
+    def immigrants(r, pop, fitness, best_genes):
+        # Replace roughly the worst third of the population with a mix of
+        # incumbent perturbations (several radii) and fresh random masks.
+        n_replace = max(2, int(np.ceil(pop_size / 3)))
+        n_replace = min(n_replace, pop_size)
+        best_mask = np.asarray(best_genes > 0.5)
+        flip_cycle = [0.02, 0.06, 0.12, 0.22, 0.35]
+        fresh_probs = [0.30, 0.50, 0.70]
+        out = []
+        for i in range(n_replace):
+            if i % 3 == 2:
+                keep_p = fresh_probs[(i // 3) % len(fresh_probs)]
+                mask = r.random(dim) < keep_p
+            else:
+                mask = best_mask.copy()
+                flips = r.random(dim) < flip_cycle[i % len(flip_cycle)]
+                mask[flips] = ~mask[flips]
+            out.append(mask.astype(np.float64))
+        return np.vstack(out) if out else np.empty((0, dim), dtype=np.float64)
 
     best_genes, best_fit, history = _run_ga(
         wrapped, dim, pop_size=pop_size, generations=generations,
         seed=seed, mutate=mutate, init_pop=init, log_prefix="GA-features",
+        tournament_size=int(tournament_size),
+        stagnation_limit=(None if stagnation_limit is None else int(stagnation_limit)),
+        immigrant_fn=immigrants, log_unique=True,
     )
-    mask = best_genes > 0.5
-    if mask.sum() < min_features:
+    mask = np.asarray(best_genes > 0.5)
+    if int(mask.sum()) < min_features:
         off = np.where(~mask)[0]
         mask[rng.choice(off, size=min_features - int(mask.sum()), replace=False)] = True
     return mask, best_fit, history

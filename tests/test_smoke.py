@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 from ea_sdk.metrics import evaluate as sdk_evaluate  # noqa: E402
 from src.features import RowFeatureBuilder, transform_array  # noqa: E402
-from src.ga import optimize_ensemble_weights  # noqa: E402
+from src.ga import optimize_ensemble_weights, optimize_feature_mask  # noqa: E402
 from src.scoring_fast import fast_score, fast_score_codes, to_codes  # noqa: E402
 
 
@@ -101,6 +101,43 @@ def test_ga_weights_improve_oof():
                              np.argmax((probs[0] + probs[1]) / 2, axis=1))["score"]
     assert opt["oof_score"] >= equal - 1e-9
     assert abs(opt["weights"].sum() - 1.0) < 1e-9
+
+
+def test_feature_ga_diversity_restart_and_sparse_signal():
+    import contextlib
+    import io
+
+    n = 36
+    important = np.arange(6)
+
+    def raw_fitness(mask):
+        found = int(mask[important].sum())
+        extra = int(mask.sum() - found)
+        return 0.55 * (found / len(important)) - 0.012 * extra - 0.0005 * int(mask.sum())
+
+    def sparse_fitness(mask):
+        calls.append(np.asarray(mask).tobytes())
+        return raw_fitness(mask)
+
+    calls = []
+    with contextlib.redirect_stdout(io.StringIO()):
+        mask, best_fit, history = optimize_feature_mask(
+            sparse_fitness, n, seed=123, pop_size=24, generations=16,
+            min_features=1)
+    all_fit = raw_fitness(np.ones(n, dtype=bool))
+    assert best_fit >= all_fit - 1e-12
+    assert mask[important].all()
+    assert int(mask.sum()) <= 14
+    assert len(history) == 17
+    # Fitness cache: the (expensive) user function must never see a duplicate mask.
+    assert len(calls) == len(set(calls))
+
+    # Flat fitness never improves, so the stagnation restart must trigger.
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        optimize_feature_mask(lambda m: 0.0, 24, seed=7, pop_size=10,
+                              generations=6, min_features=1)
+    assert "restart-injected" in buf.getvalue()
 
 
 def test_forest_payload_parity():
@@ -382,6 +419,8 @@ def test_naming_zip_registry_and_preset():
 
     cfg = TrainConfig().apply_preset("workstation")
     assert cfg.n_jobs == -1 and cfg.rf_max_rows >= 300_000 and cfg.oof_splits == 5
+    assert cfg.ga_feature_pop == 20 and cfg.ga_feature_gens == 20
+    assert cfg.ga_parsimony == 2e-5
 
 
 def test_stepwise_pipeline_checkpoint_reuse():
@@ -488,6 +527,7 @@ ALL = [
     test_builder_row_parity_and_clipping,
     test_package_transform_parity,
     test_ga_weights_improve_oof,
+    test_feature_ga_diversity_restart_and_sparse_signal,
     test_forest_payload_parity,
     test_boosting_bagging_members_parity,
     test_other_algorithms_parity,
