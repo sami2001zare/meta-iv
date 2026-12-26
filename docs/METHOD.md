@@ -126,26 +126,40 @@ freezes mask/weights/offsets. Seeds are fixed and recorded in
 
 Boosting and bagging are combined deliberately — boosting (GBDTs) for
 bias reduction, bagging (bootstrap aggregating / randomized trees) for
-variance reduction; bagging a booster as well:
+variance reduction; bagging a booster as well. Defaults are curated for
+the training-time and per-row-latency budgets; opt-in members are added
+with `--members` (e.g. `--members lgbm_a,xgboost,adaboost,mlp`):
 
-| Member | Technique | Configuration | Diversity role |
+| Member | Technique | Default? | Configuration |
 |---|---|---|---|
-| `lgbm_a` | boosting | LightGBM multiclass, 650 trees, lr .05, 63 leaves, class_weight=balanced, colsample .8 | main GBDT |
-| `lgbm_b` | boosting | LightGBM **multiclassova**, 500 trees, lr .06, 31 leaves, natural priors, colsample .65, α=.1 | different objective/geometry |
-| `lgbm_bagged` | **bagged boosting** | 5 LightGBMs (220 trees each) on 70% bootstrap samples, averaged | variance-reduced GBDT; decorrelated from a/b |
-| `random_forest` | bagging | RF 120 trees, depth ≤15, min_leaf 10, balanced subsample, ≤100k rows | bagging decorrelation |
-| `extratrees` | bagging (randomization) | ExtraTrees 140 trees, depth ≤15, min_leaf 10, random split thresholds, ≤100k rows | randomized splits decorrelate further than RF |
-| `logreg` | linear | Multinomial logistic regression (C=.1, balanced) on RobustScaler pipeline | linear boundary |
-| `lda` | linear | LDA with shrinkage on RobustScaler pipeline | second, very different linear rule (cheap) |
+| `lgbm_a` | boosting | ✔ | LightGBM multiclass, 650 trees, lr .05, 63 leaves, balanced, colsample .8 |
+| `lgbm_b` | boosting | ✔ | LightGBM **multiclassova**, 500 trees, lr .06, 31 leaves, natural priors, colsample .65, α=.1 |
+| `lgbm_bagged` | **bagged boosting** | ✔ | 5 LightGBMs (220 trees) on 70% bootstrap samples, averaged |
+| `xgboost` | boosting | ✔ | XGBoost hist, 500 trees, depth 7, lr .05, λ=2 α=.05, balanced sample weights (labels internally encoded 0..K-1) |
+| `histgb` | boosting | ✔ | sklearn HistGradientBoosting, 350 iters, lr .06, 31 leaves, L2=1, balanced — no extra dependency |
+| `dlp` | deep learning | ✔ | Deep MLP (256→128) trained in pure numpy (`src/dl.py`): dropout, AdamW, cosine LR, label smoothing, internal early stopping. Exported to the package as numpy weights — server needs no DL framework (torch-sized installs avoided) |
+| `lgbm_goss` | boosting (GOSS) | opt-in | LightGBM GOSS one-side sampling, 650 trees |
+| `lgbm_dart` | boosting (DART) | opt-in | LightGBM DART dropout boosting, 350 trees (slower to train) |
+| `random_forest` | bagging | ✔ | RF 120 trees, depth ≤15, min_leaf 10, balanced subsample, ≤100k rows |
+| `extratrees` | bagging | ✔ | ExtraTrees 140 trees, depth ≤15, random split thresholds, ≤100k rows |
+| `adaboost` | boosting (classic) | opt-in | AdaBoost SAMME, depth-3 trees ×150 on a row subsample. Off by default: its reweighting chases label noise, which barrier-hit labels have plenty of — A/B it via `--members` |
+| `logreg` | linear | ✔ | Multinomial logistic regression (C=.1, balanced) on RobustScaler pipeline |
+| `lda` | linear | ✔ | LDA with shrinkage on RobustScaler pipeline |
+| `gnb` | generative | opt-in | Gaussian naive Bayes (near-zero cost) |
+| `mlp` | neural net | opt-in | MLP (128,) on RobustScaler pipeline, row subsample |
 
-AdaBoost was considered and left out: its reweighting chase makes it
-sensitive to label noise/outliers in data like ours, and its multiclass
-probabilities are crude; bagged boosting covers the variance-reduction
-goal more robustly.
+CatBoost was considered and omitted: it mainly shines on categorical
+features (we have none) and adds a heavy install for the 30-minute
+server budget; XGBoost/HistGB/LightGBM already give three independent
+GBDT implementations.
 
-Probabilities are aligned to LABEL_ORDER [-1, 0, 1] per member before
-combining. Near-zero-weight members are pruned from the package
-(renormalized) so they cost neither latency nor size.
+Probabilities are aligned to LABEL_ORDER [-1, 0, 1] per member, then
+**temperature-calibrated**: a per-member temperature T (minimizing OOF
+negative log-likelihood, `src/calibration.py`) rescales each member's
+confidence before averaging, so differently-scaled families (GBDT vs
+LDA vs DL) combine fairly. Temperatures are stored in the bundle and
+applied in `update()`. Near-zero-weight members are pruned from the
+package (renormalized) so they cost neither latency nor size.
 
 ## 6. Model disagreement (`src/disagreement.py`)
 
@@ -187,7 +201,11 @@ relative comparison and a smoke check, and prefer robust choices
 
 `submission/` contains `manifest.json` (benchmark_2), `model.py`,
 `requirements.txt` (server-preinstalled pins from the guide +
-`lightgbm==4.6.0`), and `artifacts/bundle.joblib` (written by training).
+`lightgbm==4.6.0` + `xgboost==3.0.5`), and
+`artifacts/bundle.joblib` (written by training). XGBoost adds one
+wheel download at install time (well within the 30-minute budget);
+if that ever became a concern, drop `xgboost` via `--members` and
+retrain (step 6) without it.
 
 Server limits (guide): 2 CPU cores, 4 GB RAM, ZIP ≤ 200 MB, all 52,908
 test rows within 20 minutes, one row per `update()` call.

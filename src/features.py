@@ -67,15 +67,16 @@ def transform_array(X, params: dict) -> np.ndarray:
         blocks.append((base * base).astype(np.float32))
 
     if flags.get("use_row_aggs"):
+        qs = np.quantile(base, [0.25, 0.5, 0.75], axis=1)  # one call, same values
         aggs = np.column_stack(
             [
                 base.mean(axis=1),
                 base.std(axis=1),
                 base.min(axis=1),
                 base.max(axis=1),
-                np.median(base, axis=1),
-                np.quantile(base, 0.25, axis=1),
-                np.quantile(base, 0.75, axis=1),
+                qs[1],
+                qs[0],
+                qs[2],
                 (base > 0).mean(axis=1),
                 np.abs(base).mean(axis=1),
             ]
@@ -191,7 +192,13 @@ class RowFeatureBuilder:
         return self
 
     def _screen_pairs(self, base: np.ndarray, y: np.ndarray, n: int):
-        """Rank i<j pairs by eta^2 of (x_i * x_j) across the 3 classes."""
+        """Rank i<j pairs by eta^2 of (x_i * x_j) across the 3 classes.
+
+        Optimized with Gram matrices: the per-class sums of x_i*x_j are
+        exactly the upper triangle of each class Gram matrix B_c^T B_c,
+        and sum((x_i*x_j)^2) is the Gram of B^2.  A handful of BLAS
+        matmuls replace ~p^2/2 Python-loop iterations (identical eta^2).
+        """
         rng = np.random.default_rng(self.seed)
         if n > self.pair_screen_rows:
             idx = rng.choice(n, size=self.pair_screen_rows, replace=False)
@@ -203,25 +210,31 @@ class RowFeatureBuilder:
         codes = np.searchsorted(np.asarray(LABELS), yy)
         if codes.min() < 0 or codes.max() > 2:
             return []
-        p = B.shape[1]
-        scored: list[tuple[float, int, int]] = []
+        m, p = B.shape
+        B64 = B.astype(np.float64)
         counts = np.bincount(codes, minlength=3).astype(np.float64)
-        for i in range(p):
-            Bi = B[:, i].astype(np.float64)
-            for j in range(i + 1, p):
-                prod = Bi * B[:, j].astype(np.float64)
-                sums = np.bincount(codes, weights=prod, minlength=3)
-                grand = prod.sum()
-                total_ss = float(np.sum((prod - grand / len(prod)) ** 2))
-                if total_ss <= 0:
-                    eta2 = 0.0
-                else:
-                    means = sums / np.maximum(counts, 1)
-                    between = float(np.sum(counts * (means - grand / len(prod)) ** 2))
-                    eta2 = between / total_ss
-                scored.append((eta2, i, j))
-        scored.sort(reverse=True)
-        return [(i, j) for _, i, j in scored[: self.n_interaction_pairs]]
+        # Between-class SS for every pair at once:
+        # between = sum_c S_c^2/count_c - S_total^2/m, with S_c the
+        # class Gram matrices and S_total their sum.
+        between = np.zeros((p, p), dtype=np.float64)
+        total_sums = np.zeros((p, p), dtype=np.float64)
+        for c in range(3):
+            Bc = B64[codes == c]
+            if len(Bc) == 0 or counts[c] == 0:
+                continue
+            gram_c = Bc.T @ Bc
+            total_sums += gram_c
+            between += (gram_c ** 2) / counts[c]
+        between -= (total_sums ** 2) / m
+        # Total SS: sum((x_i x_j)^2) - S_total^2/m, from the Gram of B^2.
+        B2 = B64 * B64
+        total_ss = (B2.T @ B2) - (total_sums ** 2) / m
+        with np.errstate(divide="ignore", invalid="ignore"):
+            eta2 = np.where(total_ss > 0, between / np.where(total_ss > 0, total_ss, 1.0), 0.0)
+        iu = np.triu_indices(p, k=1)
+        vals = eta2[iu]
+        top = np.argsort(vals)[::-1][: self.n_interaction_pairs]
+        return [(int(iu[0][t]), int(iu[1][t])) for t in top]
 
     def refit_values_only(self, X):
         """Refit lo/hi/medians on new data, freeze column structure.

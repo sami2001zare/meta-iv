@@ -42,7 +42,7 @@ class TrainConfig:
 
     # OOF + members
     oof_splits: int = 3
-    rf_max_rows: int = 100_000
+    rf_max_rows: int = 100_000  # row cap for subsample-trained members
 
     # GA ensemble weights/offsets
     skip_ga_weights: bool = False

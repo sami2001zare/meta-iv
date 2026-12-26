@@ -158,6 +158,123 @@ def test_boosting_bagging_members_parity():
         assert np.max(np.abs(outs - ref)) < 1e-9, name
 
 
+def test_other_algorithms_parity():
+    """New boosting/other members: package path == sklearn predict_proba."""
+    import warnings
+    warnings.filterwarnings("ignore")
+    from src.models import make_member, predict_proba_aligned
+    from src.train import convert_member
+    df = make_synthetic(n=2000, p=12, seed=19)
+    cols = [c for c in df.columns if c != "label"]
+    X = df[cols].to_numpy(dtype=np.float32)
+    y = df["label"].to_numpy()
+    b = RowFeatureBuilder(n_interaction_pairs=0, use_interactions=False)
+    b.fit(X, y, feature_names=cols)
+    Z = b.transform(X)
+    spec = importlib.util.spec_from_file_location(
+        "pkg_model_other", ROOT / "submission/model.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    m = mod.Model.__new__(mod.Model)
+    for name in ("xgboost", "histgb", "lgbm_goss", "lgbm_dart",
+                 "adaboost", "gnb", "mlp"):
+        est = make_member(name, seed=3, n_jobs=2, level="fast")
+        est.fit(Z, y)
+        ref = predict_proba_aligned(est, Z[:100])
+        _, kind, payload, cidx = convert_member(name, est)
+        outs = np.array([m._member_probs(kind, payload, cidx, Z[i:i + 1])[0]
+                         for i in range(100)])
+        print(f"  {name} ({kind}): maxdiff={np.max(np.abs(outs - ref)):.2e}")
+        # MLP matmul reduction order differs batch-vs-single-row (~1e-7).
+        tol = 1e-6 if name == "mlp" else 1e-9
+        assert np.max(np.abs(outs - ref)) < tol, name
+
+
+def test_dl_gradient_check_and_parity():
+    """DL: analytic gradients == finite differences; package == estimator."""
+    import warnings
+    warnings.filterwarnings("ignore")
+    from src.dl import NumpyMLPClassifier
+    from src.models import make_member, predict_proba_aligned
+    from src.train import convert_member
+
+    # Gradient check on a tiny float64 net (dropout off).
+    rng = np.random.default_rng(0)
+    clf = NumpyMLPClassifier(hidden_dims=(6,), dropout=0.0,
+                             label_smoothing=0.0, dtype=np.float64)
+    params = clf._init_params(rng, [5, 6, 3])
+    X = rng.normal(size=(9, 5))
+    codes = rng.integers(0, 3, 9)
+    w = np.ones(9)
+    _, grads = clf._loss_and_grads(X, codes, w, params,
+                                   np.random.default_rng(1), training=True)
+    maxerr = 0.0
+    for li, (W, b) in enumerate(params):
+        for arr, garr in [(W, grads[li][0]), (b, grads[li][1])]:
+            it = np.nditer(arr, flags=["multi_index"])
+            while not it.finished:
+                idx = it.multi_index
+                orig = arr[idx]
+                arr[idx] = orig + 1e-6
+                lp, _ = clf._loss_and_grads(X, codes, w, params,
+                                            np.random.default_rng(1), training=True)
+                arr[idx] = orig - 1e-6
+                lm, _ = clf._loss_and_grads(X, codes, w, params,
+                                            np.random.default_rng(1), training=True)
+                arr[idx] = orig
+                maxerr = max(maxerr, abs((lp - lm) / 2e-6 - garr[idx]))
+                it.iternext()
+    assert maxerr < 1e-6, maxerr
+
+    # Fit parity: estimator batch probs vs package per-row numpy forward.
+    df = make_synthetic(n=2000, p=12, seed=23)
+    cols = [c for c in df.columns if c != "label"]
+    Xraw = df[cols].to_numpy(dtype=np.float32)
+    y = df["label"].to_numpy()
+    b = RowFeatureBuilder(n_interaction_pairs=0, use_interactions=False)
+    b.fit(Xraw, y, feature_names=cols)
+    Z = b.transform(Xraw)
+    est = make_member("dlp", seed=3, n_jobs=2, level="fast")
+    est.fit(Z, y)
+    ref = predict_proba_aligned(est, Z[:100])
+    _, kind, payload, cidx = convert_member("dlp", est)
+    spec = importlib.util.spec_from_file_location(
+        "pkg_model_dl", ROOT / "submission/model.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    m = mod.Model.__new__(mod.Model)
+    outs = np.array([m._member_probs(kind, payload, cidx, Z[i:i + 1])[0]
+                     for i in range(100)])
+    assert np.max(np.abs(outs - ref)) < 1e-6
+
+
+def test_temperature_scaling_improves_nll():
+    from src.calibration import _nll, fit_temperature
+    from src.scoring_fast import to_codes
+    rng = np.random.default_rng(4)
+    n = 4000
+    y = rng.choice([-1, 0, 1], size=n, p=[0.25, 0.5, 0.25])
+    logits = rng.normal(0, 1, size=(n, 3))
+    logits[np.arange(n), to_codes(y)] += 1.2
+    logits *= 3.0  # overconfident
+    e = np.exp(logits - logits.max(axis=1, keepdims=True))
+    probs = e / e.sum(axis=1, keepdims=True)
+    T = fit_temperature(probs, y)
+    assert T > 1.0
+    assert _nll(probs, to_codes(y), T) < _nll(probs, to_codes(y), 1.0)
+
+
+def test_pair_screening_planted_interaction():
+    rng = np.random.default_rng(2)
+    n, p = 3000, 14
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    lat = X[:, 2] * X[:, 3] + rng.normal(0, 0.3, n)
+    y = np.where(lat > 0.7, 1, np.where(lat < -0.7, -1, 0))
+    b = RowFeatureBuilder(n_interaction_pairs=5, pair_screen_rows=100_000)
+    b.fit(X, y)
+    assert (2, 3) in b.params_["pairs"]
+
+
 def test_stepwise_pipeline_checkpoint_reuse():
     """Stepwise stages cache results; reruns skip recomputation."""
     df = make_synthetic(n=4000, p=20, seed=17)
@@ -264,6 +381,10 @@ ALL = [
     test_ga_weights_improve_oof,
     test_forest_payload_parity,
     test_boosting_bagging_members_parity,
+    test_other_algorithms_parity,
+    test_dl_gradient_check_and_parity,
+    test_temperature_scaling_improves_nll,
+    test_pair_screening_planted_interaction,
     test_stepwise_pipeline_checkpoint_reuse,
     test_end_to_end_quick_package,
 ]

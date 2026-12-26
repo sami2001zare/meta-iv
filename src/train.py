@@ -39,12 +39,14 @@ import numpy as np
 import pandas as pd
 
 warnings.filterwarnings("ignore", message=".*does not have valid feature names.*")
+warnings.filterwarnings("ignore", message=".*did not converge.*")
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from ea_sdk.metrics import evaluate as sdk_evaluate  # noqa: E402
+from src.calibration import fit_temperatures, temper_member_probs, temper_probs  # noqa: E402
 from src.config import TrainConfig  # noqa: E402
 from src.disagreement import disagreement_report, format_markdown  # noqa: E402
 from src.eda import write_eda  # noqa: E402
@@ -104,8 +106,14 @@ def load_data(path: Path) -> pd.DataFrame:
 
 
 def fit_member(name, X, y, cfg: TrainConfig, seed_offset=0):
-    """Fit one member; forest members train on a stratified subsample."""
-    if name in ("random_forest", "extratrees") and len(y) > cfg.rf_max_rows:
+    """Fit one member.
+
+    Subsample-trained members (forests, AdaBoost, MLP) fit on a
+    stratified subsample capped at cfg.rf_max_rows rows; XGBoost gets
+    balanced sample weights (it has no class_weight parameter).
+    """
+    from src.models import SUBSAMPLE_MEMBERS
+    if name in SUBSAMPLE_MEMBERS and len(y) > cfg.rf_max_rows:
         idx = stratified_subsample_idx(y, np.arange(len(y)), cfg.rf_max_rows,
                                        cfg.seed + seed_offset)
         est = make_member(name, seed=cfg.seed + seed_offset, n_jobs=cfg.n_jobs,
@@ -114,7 +122,11 @@ def fit_member(name, X, y, cfg: TrainConfig, seed_offset=0):
         return est
     est = make_member(name, seed=cfg.seed + seed_offset, n_jobs=cfg.n_jobs,
                       level=cfg.member_level)
-    est.fit(X, y)
+    if name == "xgboost":
+        from sklearn.utils.class_weight import compute_sample_weight
+        est.fit(X, y, sample_weight=compute_sample_weight("balanced", y))
+    else:
+        est.fit(X, y)
     return est
 
 
@@ -167,20 +179,31 @@ def _forest_payload(est):
 
 def convert_member(name, est):
     """Bundle representation: (name, kind, payload, class_idx)."""
-    if name in ("lgbm_a", "lgbm_b"):
+    if name in ("lgbm_a", "lgbm_b", "lgbm_goss", "lgbm_dart"):
         # Booster columns follow sorted-class order == est.classes_ order.
         return (name, "booster", est.booster_, member_class_idx(est))
     if name == "lgbm_bagged":
         # BaggingClassifier of LGBMs -> average of raw boosters at inference.
         boosters = [e.booster_ for e in est.estimators_]
         return (name, "boosters", boosters, member_class_idx(est))
+    if name == "xgboost":
+        return (name, "xgbooster", est.get_booster(), member_class_idx(est))
+    if name == "adaboost":
+        payload = {"forest": _forest_payload(est),
+                   "weights": np.asarray(est.estimator_weights_, dtype=np.float64)}
+        return (name, "adaboost", payload, member_class_idx(est))
+    if name == "dlp":
+        payload = {"weights": est.weights_, "center": est.center_,
+                   "scale": est.scale_}
+        return (name, "numpy_mlp", payload, member_class_idx(est))
     if name in ("random_forest", "extratrees"):
         return (name, "forest", _forest_payload(est), member_class_idx(est))
+    # histgb, logreg, lda, gnb, mlp: plain sklearn estimators/pipelines.
     return (name, "sklearn", est, member_class_idx(est))
 
 
 def build_bundle(columns, builder, selected_idx, fitted_members, weights,
-                 offsets, fallback_label):
+                 offsets, fallback_label, temperatures=None):
     members = [convert_member(name, est) for name, est in fitted_members]
     return {
         "columns": list(columns),
@@ -188,6 +211,9 @@ def build_bundle(columns, builder, selected_idx, fitted_members, weights,
         "selected_idx": np.asarray(selected_idx, dtype=np.int64),
         "members": members,
         "weights": np.asarray(weights, dtype=np.float64),
+        "temperatures": (np.asarray(temperatures, dtype=np.float64)
+                         if temperatures is not None
+                         else np.ones(len(fitted_members))),
         "offsets": np.asarray(offsets, dtype=np.float64),
         "fallback_label": int(fallback_label),
         "labels": list(LABELS),
@@ -209,7 +235,7 @@ def main():
     ap.add_argument("--drop-extreme-rows", action="store_true")
     ap.add_argument("--isolation-filter", action="store_true")
     ap.add_argument("--members", type=str, default="",
-                    help="comma list subset of lgbm_a,lgbm_b,random_forest,logreg,lda")
+                    help="comma list subset of ensemble members (see src/models.py: default 9 + opt-in lgbm_goss,lgbm_dart,adaboost,mlp,gnb)")
     args = ap.parse_args()
 
     cfg = TrainConfig(seed=args.seed, n_jobs=args.n_jobs, final_fit=args.final_fit)
@@ -313,10 +339,14 @@ def main():
         y_ga_va = y_tr_fit[ga_va_pos]
         y_ga_va_code = to_codes(y_ga_va)
 
+        # Materialize eval matrices once (fitness then only slices columns).
+        X_ga_tr_full = X_tr_cand[ga_tr_pos]
+        X_ga_va_full = X_tr_cand[ga_va_pos]
+
         def ga_fitness(mask):
             est = make_member("lgbm_a", seed=cfg.seed, n_jobs=cfg.n_jobs, level="fast")
-            est.fit(X_tr_cand[ga_tr_pos][:, mask], y_tr_fit[ga_tr_pos])
-            proba = predict_proba_aligned(est, X_tr_cand[ga_va_pos][:, mask])
+            est.fit(X_ga_tr_full[:, mask], y_tr_fit[ga_tr_pos])
+            proba = predict_proba_aligned(est, X_ga_va_full[:, mask])
             pred_code = np.argmax(proba, axis=1)
             sc = fast_score(y_ga_va, np.array(LABELS)[pred_code])["score"]
             return sc - 1e-5 * int(mask.sum())  # tiny parsimony pressure
@@ -351,6 +381,14 @@ def main():
             est = fit_member(name, X_tr[f_tr], y_tr_fit[f_tr], cfg, seed_offset=fold)
             oof_probs[name][f_va] = predict_proba_aligned(est, X_tr[f_va])
             log(f"  fold {fold} {name}: {time.time()-t0:.1f}s")
+
+    # Per-member temperature calibration on OOF (NLL-optimal scaling);
+    # per-member argmax is unchanged, ensemble combination improves.
+    temperatures_map = fit_temperatures(oof_probs, y_tr_fit)
+    temperatures = np.array([temperatures_map[k] for k in cfg.members])
+    oof_probs = temper_member_probs(oof_probs, temperatures_map)
+    summary["temperatures"] = {k: float(v) for k, v in temperatures_map.items()}
+    log(f"Temperatures: { {k: round(float(v),2) for k,v in temperatures_map.items()} }")
 
     if cfg.skip_ga_weights:
         weights = np.full(len(cfg.members), 1.0 / len(cfg.members))
@@ -394,6 +432,7 @@ def main():
         fitted80.append((name, est))
         ho_probs[name] = predict_proba_aligned(est, X_ho)
         log(f"  fit {name} on train80: {time.time()-t0:.1f}s")
+    ho_probs = temper_member_probs(ho_probs, temperatures_map)
     ens_ho_probs = combine_probs([ho_probs[k] for k in cfg.members], weights)
     ens_ho_pred = np.array(LABELS)[predict_codes_from_probs(ens_ho_probs, offsets)]
     holdout_eval = sdk_evaluate(y_ho, ens_ho_pred)
@@ -469,8 +508,10 @@ def main():
         fitted_final = [m for m, k in zip(fitted_final, keep_mask) if k]
         weights = weights_arr[keep_mask]
         weights = weights / weights.sum()
+        temperatures = temperatures[keep_mask]
     bundle = build_bundle(columns, bundle_builder, selected_idx, fitted_final,
-                          weights, offsets, fallback_label)
+                          weights, offsets, fallback_label,
+                          temperatures=temperatures)
     bundle_path = artifacts / "bundle.joblib"
     joblib.dump(bundle, bundle_path, compress=3)
     size_mb = bundle_path.stat().st_size / 1e6
@@ -487,7 +528,8 @@ def main():
     # In-memory reference for the same rows with the FINAL fitted members.
     ref_X = bundle_builder.transform(X_all_raw[ho_idx[:check_n]])[:, selected_idx]
     ref_probs = combine_probs(
-        [predict_proba_aligned(est, ref_X) for _, est in fitted_final], weights)
+        [temper_probs(predict_proba_aligned(est, ref_X), t)
+         for (_, est), t in zip(fitted_final, temperatures)], weights)
     ref_pred = np.array(LABELS)[predict_codes_from_probs(ref_probs, offsets)]
     t0 = time.time()
     pkg_pred = []

@@ -1,21 +1,47 @@
 """Ensemble member factories.
 
-Boosting members (gradient boosting):
+Boosting members (gradient boosting -- bias reduction):
   lgbm_a        LightGBM, balanced class weights, colsample 0.8
   lgbm_b        LightGBM multiclassova, natural priors, colsample 0.65
                 (different objective/geometry -> decorrelated errors)
   lgbm_bagged   Bagging (bootstrap aggregating) of 5 smaller LightGBMs:
                 variance reduction on top of boosting -- the classic
                 "bagged boosting" combination.
+  xgboost       XGBoost hist, depth-wise growth, reg_lambda/alpha --
+                a second GBDT implementation with different split
+                finding and regularization than LightGBM.
+  histgb        sklearn HistGradientBoosting (binned features,
+                leaf-wise growth) -- third GBDT implementation,
+                no extra dependency beyond the preinstalled sklearn.
+  lgbm_goss     [opt-in] LightGBM GOSS: gradient-based one-side
+                sampling (fast boosting variant).
+  lgbm_dart     [opt-in] LightGBM DART: dropout boosting (slower to
+                train, different regularization path).
+  adaboost      [opt-in] classic AdaBoost (SAMME) with depth-3 trees
+                on a row subsample.  Off by default: boosting's
+                reweighting chases label noise, which barrier-hit
+                labels have plenty of -- enable with --members to
+                test it against the holdout.
 
 Bagging members (bootstrap aggregating / randomized trees):
   random_forest sklearn RandomForest (capped depth/rows for size+speed)
   extratrees    ExtraTrees: bagged trees with random split thresholds
                 (randomization decorrelates trees further than RF)
 
-Linear members:
+Linear / probabilistic members:
   logreg        multinomial logistic regression on RobustScaler pipeline
   lda           LDA (second, very different linear rule; cheap)
+  gnb           [opt-in] Gaussian naive Bayes (generative; near-free)
+  mlp           [opt-in] sklearn MLP (one hidden layer) on a row
+                subsample -- smooth nonlinear boundary unlike trees.
+  dlp           Deep MLP (numpy-trained, src/dl.py): 2 hidden layers,
+                dropout + AdamW + cosine LR + early stopping.
+                Exported to the package as pure-numpy weights, so
+                inference needs no DL framework on the server.
+
+MEMBER_NAMES are the *default* ensemble (curated for the training-time
+and per-row-latency budgets); opt-in members are enabled by adding
+them to --members, e.g. --members lgbm_a,xgboost,adaboost,mlp,gnb.
 
 `level` = "full" | "fast" (GA proxy / quick mode).
 All members expose predict_proba; use predict_proba_aligned() to reorder
@@ -25,18 +51,28 @@ from __future__ import annotations
 
 import numpy as np
 import lightgbm as lgb
+import xgboost as xgb
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
-from sklearn.ensemble import BaggingClassifier, ExtraTreesClassifier, RandomForestClassifier
+from sklearn.ensemble import (
+    AdaBoostClassifier, BaggingClassifier, ExtraTreesClassifier,
+    HistGradientBoostingClassifier, RandomForestClassifier,
+)
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
+from sklearn.naive_bayes import GaussianNB
+from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import RobustScaler
+from sklearn.tree import DecisionTreeClassifier
 
 LABELS = [-1, 0, 1]
-MEMBER_NAMES = ["lgbm_a", "lgbm_b", "lgbm_bagged", "random_forest",
-                "extratrees", "logreg", "lda"]
-# Members trained on a row subsample (fit_member handles the cap).
-TREE_SUBSAMPLE_MEMBERS = ("random_forest", "extratrees")
+# Default ensemble (see module docstring for opt-in members).
+MEMBER_NAMES = ["lgbm_a", "lgbm_b", "lgbm_bagged", "xgboost", "histgb", "dlp",
+                "random_forest", "extratrees", "logreg", "lda"]
+OPTIONAL_MEMBERS = ["lgbm_goss", "lgbm_dart", "adaboost", "mlp", "gnb"]
+ALL_MEMBERS = MEMBER_NAMES + OPTIONAL_MEMBERS
+# Members trained on a stratified row subsample (fit_member handles cap).
+SUBSAMPLE_MEMBERS = ("random_forest", "extratrees", "adaboost", "mlp")
 
 
 def make_lgbm_a(seed=42, n_jobs=2, level="full"):
@@ -149,14 +185,169 @@ def make_lda(seed=42, n_jobs=2, level="full"):
     ])
 
 
+class _EncodedXGBClassifier(xgb.XGBClassifier):
+    """XGBClassifier accepting arbitrary labels (e.g. -1/0/1).
+
+    XGBoost >= 3.0 requires classes encoded as 0..K-1.  We encode
+    internally (sorted-label order, which is also the booster column
+    order) and expose the true labels via classes_, so the rest of the
+    pipeline (probability alignment, package conversion) is unchanged.
+    """
+
+    @property
+    def classes_(self):
+        override = self.__dict__.get("_classes_override")
+        if override is not None:
+            return override
+        return xgb.XGBClassifier.classes_.fget(self)
+
+    @classes_.setter
+    def classes_(self, value):
+        self.__dict__["_classes_override"] = np.asarray(value)
+
+    def fit(self, X, y, sample_weight=None, **kwargs):
+        classes = np.unique(y)
+        codes = np.searchsorted(classes, y)
+        super().fit(X, codes, sample_weight=sample_weight, **kwargs)
+        self.__dict__["_classes_override"] = classes
+        return self
+
+
+def make_xgboost(seed=42, n_jobs=2, level="full"):
+    """XGBoost (hist): depth-wise GBDT, different from LightGBM's leaf-wise.
+
+    Class balancing is applied via sample weights in fit_member
+    (XGBClassifier has no class_weight parameter).
+    """
+    if level == "fast":
+        params = dict(n_estimators=200, learning_rate=0.08, max_depth=6)
+    else:
+        params = dict(n_estimators=500, learning_rate=0.05, max_depth=7)
+    return _EncodedXGBClassifier(
+        objective="multi:softprob",
+        tree_method="hist",
+        subsample=0.85, colsample_bytree=0.7,
+        reg_lambda=2.0, reg_alpha=0.05, min_child_weight=5,
+        random_state=seed + 606, n_jobs=n_jobs,
+        **params,
+    )
+
+
+def make_histgb(seed=42, n_jobs=2, level="full"):
+    """sklearn HistGradientBoosting: binned, leaf-wise GBDT (no extra dep)."""
+    if level == "fast":
+        params = dict(max_iter=150, learning_rate=0.08)
+    else:
+        params = dict(max_iter=350, learning_rate=0.06)
+    return HistGradientBoostingClassifier(
+        loss="log_loss",
+        max_leaf_nodes=31, min_samples_leaf=40,
+        l2_regularization=1.0, max_features=0.8,
+        class_weight="balanced", early_stopping=False,
+        random_state=seed + 707,
+        **params,
+    )
+
+
+def make_lgbm_goss(seed=42, n_jobs=2, level="full"):
+    """LightGBM GOSS boosting: gradient-based one-side sampling."""
+    if level == "fast":
+        params = dict(n_estimators=180, learning_rate=0.08, num_leaves=31)
+    else:
+        params = dict(n_estimators=650, learning_rate=0.05, num_leaves=63)
+    return lgb.LGBMClassifier(
+        boosting_type="goss", top_rate=0.2, other_rate=0.1,
+        objective="multiclass", colsample_bytree=0.8,
+        min_child_samples=40, reg_lambda=1.0, class_weight="balanced",
+        random_state=seed + 808, n_jobs=n_jobs, verbose=-1, **params,
+    )
+
+
+def make_lgbm_dart(seed=42, n_jobs=2, level="full"):
+    """LightGBM DART boosting: dropout trees (slower training, opt-in)."""
+    if level == "fast":
+        params = dict(n_estimators=120, learning_rate=0.08, num_leaves=31)
+    else:
+        params = dict(n_estimators=350, learning_rate=0.06, num_leaves=31)
+    return lgb.LGBMClassifier(
+        boosting_type="dart", drop_rate=0.1, skip_drop=0.5,
+        objective="multiclass", colsample_bytree=0.8,
+        subsample=0.9, subsample_freq=1,
+        min_child_samples=40, reg_lambda=1.0, class_weight="balanced",
+        random_state=seed + 909, n_jobs=n_jobs, verbose=-1, **params,
+    )
+
+
+def make_adaboost(seed=42, n_jobs=2, level="full"):
+    """Classic AdaBoost (SAMME in sklearn >= 1.6) with depth-3 trees.
+
+    Opt-in: trained on a row subsample by fit_member.  AdaBoost's
+    reweighting amplifies label noise, so it is not in the default
+    ensemble -- enable it with --members to A/B it on the holdout.
+    Package conversion stores raw tree arrays + estimator weights for
+    exact manual traversal (see src/train.convert_member).
+    """
+    base = DecisionTreeClassifier(
+        max_depth=3, min_samples_leaf=20, random_state=seed + 111)
+    return AdaBoostClassifier(
+        estimator=base,
+        n_estimators=60 if level == "fast" else 150,
+        learning_rate=0.8, random_state=seed + 222)
+
+
+def make_mlp(seed=42, n_jobs=2, level="full"):
+    """One-hidden-layer MLP on a RobustScaler pipeline (opt-in).
+
+    Trained on a row subsample by fit_member; smooth decision boundary
+    diversity vs the tree ensemble.  Inference is a small matmul.
+    """
+    if level == "fast":
+        hidden, iters = (64,), 12
+    else:
+        hidden, iters = (128,), 30
+    return Pipeline([
+        ("imputer", SimpleImputer(strategy="median")),
+        ("scaler", RobustScaler()),
+        ("clf", MLPClassifier(
+            hidden_layer_sizes=hidden, activation="relu", alpha=0.001,
+            batch_size=256, learning_rate_init=0.001, max_iter=iters,
+            early_stopping=False, random_state=seed + 333)),
+    ])
+
+
+def make_dlp(seed=42, n_jobs=2, level="full"):
+    """Deep tabular MLP trained in pure numpy (src/dl.py)."""
+    from src.dl import NumpyMLPClassifier
+    if level == "fast":
+        return NumpyMLPClassifier(
+            hidden_dims=(128, 64), epochs=15, patience=5,
+            batch_size=512, max_train_rows=40_000, seed=seed + 444)
+    return NumpyMLPClassifier(
+        hidden_dims=(256, 128), epochs=40, patience=7,
+        batch_size=512, max_train_rows=None, seed=seed + 444)
+
+
+def make_gnb(seed=42, n_jobs=2, level="full"):
+    """Gaussian naive Bayes (opt-in): generative, near-zero cost."""
+    return GaussianNB(var_smoothing=1e-8)
+
+
 BUILDERS = {
     "lgbm_a": make_lgbm_a,
     "lgbm_b": make_lgbm_b,
     "lgbm_bagged": make_lgbm_bagged,
+    "lgbm_goss": make_lgbm_goss,
+    "lgbm_dart": make_lgbm_dart,
+    "xgboost": make_xgboost,
+    "histgb": make_histgb,
     "random_forest": make_random_forest,
     "extratrees": make_extratrees,
+    "adaboost": make_adaboost,
     "logreg": make_logreg,
     "lda": make_lda,
+    "gnb": make_gnb,
+    "mlp": make_mlp,
+    "dlp": make_dlp,
 }
 
 

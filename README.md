@@ -131,8 +131,12 @@ Local `ea_sdk/replay.py` is only for your own check: it scores a split of the pu
 
 ## Our pipeline (team addition)
 
-Metaheuristic feature engineering + a five-member ensemble
-(LightGBM A/B, RandomForest, logistic regression, LDA), built for the
+Metaheuristic feature engineering + a boosting/bagging/linear ensemble
+(LightGBM A/B/bagged/GOSS/DART, XGBoost, HistGradientBoosting,
+RandomForest, ExtraTrees, AdaBoost, a numpy-trained deep MLP,
+logistic regression, LDA, and
+opt-in GaussianNB/MLP — defaults curated, extras via `--members`),
+built for the
 Benchmark-2 contract above: **row-wise features only** (rows are
 shuffled, `lookback=1`), winsorization/median imputation fitted on
 training data, a GA over feature masks, a GA over ensemble weights +

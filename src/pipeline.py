@@ -48,6 +48,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from ea_sdk.metrics import evaluate as sdk_evaluate  # noqa: E402
+from src.calibration import fit_temperatures, temper_member_probs, temper_probs  # noqa: E402
 from src.config import TrainConfig  # noqa: E402
 from src.disagreement import disagreement_report, format_markdown  # noqa: E402
 from src.features import RowFeatureBuilder  # noqa: E402
@@ -452,12 +453,18 @@ def stage_weights(args) -> dict:
     y = np.load(work / "y_train.npy")
     with np.load(work / "oof_probs.npz") as z:
         probs = {k: z[k].astype(np.float64) for k in members}
+    # Per-member temperature calibration on OOF, then temper probs.
+    temperatures_map = fit_temperatures(probs, y)
+    probs = temper_member_probs(probs, temperatures_map)
+    log(f"Temperatures: { {k: round(float(v),2) for k,v in temperatures_map.items()} }")
+    temps_payload = {k: float(v) for k, v in temperatures_map.items()}
     if cfg.skip_ga_weights:
         weights = np.full(len(members), 1.0 / len(members))
         offsets = np.zeros(3)
         payload = {"fingerprint": w_fp, "members": members,
                    "method": "equal weights (--no-ga-weights)",
                    "weights": {k: float(x) for k, x in zip(members, weights)},
+                   "temperatures": temps_payload,
                    "offsets": [0.0, 0.0, 0.0]}
     else:
         log("GA weights/offsets on stored OOF probabilities ...")
@@ -470,6 +477,7 @@ def stage_weights(args) -> dict:
                    "method": "GA + pattern search on OOF",
                    "oof_score": opt["oof_score"], "history": opt["history"],
                    "weights": {k: float(x) for k, x in zip(members, weights)},
+                   "temperatures": temps_payload,
                    "offsets": [float(x) for x in offsets]}
         log(f"OOF ensemble score={opt['oof_score']:.4f} "
             f"weights={ {k: round(float(x),3) for k,x in payload['weights'].items()} } "
@@ -509,6 +517,8 @@ def stage_final(args) -> dict:
     # Rebuild cfg restricted to the checkpointed member set/order.
     cfg.members = tuple(members)
     weights = np.array([wpayload["weights"][k] for k in members], dtype=np.float64)
+    temps_map = wpayload.get("temperatures") or {}
+    temperatures = np.array([float(temps_map.get(k, 1.0)) for k in members])
     offsets = np.array(wpayload["offsets"], dtype=np.float64)
     selected_idx = np.asarray(sel["selected_idx"], dtype=np.int64)
     final_fp = _hash_obj({
@@ -560,6 +570,7 @@ def stage_final(args) -> dict:
             fitted80.append((name, est))
             ho_probs[name] = predict_proba_aligned(est, X_ho)
             log(f"  fit {name} on train80: {time.time()-t0:.1f}s")
+        ho_probs = temper_member_probs(ho_probs, temps_map)
         ens = combine_probs([ho_probs[k] for k in members], weights)
         pred = np.array(LABELS)[predict_codes_from_probs(ens, offsets)]
         ev = sdk_evaluate(y_ho, pred)
@@ -625,6 +636,7 @@ def stage_final(args) -> dict:
         fitted_final = [m for m, k in zip(fitted_final, keep_mask) if k]
         weights = weights[keep_mask]
         weights = weights / weights.sum()
+        temperatures = temperatures[keep_mask]
 
     template = ROOT / "submission"
     for fname in ("model.py", "manifest.json", "requirements.txt"):
@@ -632,7 +644,8 @@ def stage_final(args) -> dict:
         if src_f.resolve() != dst_f.resolve():
             shutil.copyfile(src_f, dst_f)
     bundle = build_bundle(columns, bundle_builder, selected_idx, fitted_final,
-                          weights, offsets, fallback_label)
+                          weights, offsets, fallback_label,
+                          temperatures=temperatures)
     bundle_path = artifacts / "bundle.joblib"
     joblib.dump(bundle, bundle_path, compress=3)
     size_mb = bundle_path.stat().st_size / 1e6
@@ -651,7 +664,8 @@ def stage_final(args) -> dict:
     check_n = min(200, len(df) - val_start)
     ref_X = bundle_builder.transform(X_raw[val_start:val_start + check_n])[:, selected_idx]
     ref_probs = combine_probs(
-        [predict_proba_aligned(est, ref_X) for _, est in fitted_final], weights)
+        [temper_probs(predict_proba_aligned(est, ref_X), t)
+         for (_, est), t in zip(fitted_final, temperatures)], weights)
     ref_pred = np.array(LABELS)[predict_codes_from_probs(ref_probs, offsets)]
     t0 = time.time()
     pkg_pred = []
@@ -673,6 +687,7 @@ def stage_final(args) -> dict:
         "n_candidates": meta["n_candidates"], "n_selected": int(len(selected_idx)),
         "selected_names": sel["selected_names"],
         "members": members, "weights": wpayload["weights"],
+        "temperatures": wpayload.get("temperatures"),
         "offsets": wpayload["offsets"],
         "holdout": holdout_eval, "package": package_info,
         "config": vars(cfg),

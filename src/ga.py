@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .scoring_fast import combine_probs, ensemble_score_codes, predict_codes_from_probs
+from .scoring_fast import fast_score_codes, predict_codes_from_probs
 
 
 # ----------------------------------------------------------------------
@@ -111,6 +111,13 @@ def _decode_offsets(genes, n_members):
     return np.array([0.0, off12[0], off12[1]])
 
 
+def _stacked_score(y_code, stacked, w, off):
+    """Score a weight vector against pre-stacked (M, n, 3) probs (fast path)."""
+    probs = np.tensordot(np.asarray(w, dtype=np.float64), stacked, axes=(0, 0))
+    pred = predict_codes_from_probs(probs, off)
+    return fast_score_codes(y_code, pred)["score"]
+
+
 def optimize_ensemble_weights(y_code, member_probs, *, seed=42, pop_size=18,
                               generations=30, refine=True):
     """member_probs: list of aligned (n,3) OOF arrays in LABELS order."""
@@ -119,11 +126,12 @@ def optimize_ensemble_weights(y_code, member_probs, *, seed=42, pop_size=18,
     rng = np.random.default_rng(seed + 999)
     init = rng.random((pop_size, dim)) * 0.8 + 0.1
     init[0] = 0.5  # equal weights, zero offsets baseline
+    stacked = np.stack([np.asarray(p, dtype=np.float64) for p in member_probs])
 
     def fitness(genes):
         w = _decode_weight_genes(genes, n_members)
         off = _decode_offsets(genes, n_members)
-        return ensemble_score_codes(y_code, member_probs, w, off)["score"]
+        return _stacked_score(y_code, stacked, w, off)
 
     def mutate(r, child):
         child = child.copy()
@@ -140,7 +148,7 @@ def optimize_ensemble_weights(y_code, member_probs, *, seed=42, pop_size=18,
 
     if refine:
         weights, offsets, best_fit = _pattern_refine(
-            y_code, member_probs, weights, offsets, best_fit)
+            y_code, stacked, weights, offsets, best_fit)
 
     return {
         "weights": np.asarray(weights, dtype=np.float64),
@@ -150,9 +158,9 @@ def optimize_ensemble_weights(y_code, member_probs, *, seed=42, pop_size=18,
     }
 
 
-def _pattern_refine(y_code, member_probs, weights, offsets, best_fit):
+def _pattern_refine(y_code, stacked, weights, offsets, best_fit):
     def score(w, off):
-        return ensemble_score_codes(y_code, member_probs, w, off)["score"]
+        return _stacked_score(y_code, stacked, w, off)
 
     w = np.array(weights, dtype=np.float64)
     off = np.array(offsets, dtype=np.float64)
