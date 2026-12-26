@@ -175,6 +175,8 @@ The trainable package lives in `submission/` (`manifest.json`,
 `model.py`, `requirements.txt`, `artifacts/bundle.joblib` written by
 training). Each run also writes a uniquely named ZIP to
 `submissions/` (e.g. `metaiv_b2_20261225-143022_seed42_full_10members_stacking_lr_a1b2c3.zip`,
-registered in `submissions/INDEX.md`) — upload that file. On a
-workstation (many cores / lots of RAM), add `--preset workstation`
-to use all cores and larger training caps.
+registered in `submissions/INDEX.md`) — upload that file. The final
+ZIP is capped at **50 MB** by default (`--max-submission-mb` to change):
+packaging compacts/compresses first and only drops lowest-value members
+as a last resort. On a workstation (many cores / lots of RAM), add
+`--preset workstation` to use all cores and larger training caps.

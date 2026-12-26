@@ -55,6 +55,7 @@ class TrainConfig:
     # stacking_lgbm by meta-CV on OOF rows and picks the winner.
     combiner: str = "auto"
     preset: str = "server"  # "server" (2-core budget) | "workstation" (i9/32GB)
+    max_submission_mb: float = 50.0  # hard cap for the final submission ZIP
 
     final_fit: str = "full"        # "full" (100% data) | "train80"
     quick: bool = False

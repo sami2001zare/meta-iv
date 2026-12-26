@@ -26,6 +26,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import shutil
 import sys
@@ -47,7 +48,7 @@ if str(ROOT) not in sys.path:
 
 from ea_sdk.metrics import evaluate as sdk_evaluate  # noqa: E402
 from src.calibration import fit_temperatures, temper_member_probs, temper_probs  # noqa: E402
-from src.combiner import apply_combiner, evaluate_combiners, expanded_weights, fit_combiner  # noqa: E402
+from src.combiner import apply_combiner, equal_voting_spec, evaluate_combiners, expanded_weights, fit_combiner  # noqa: E402
 from src.config import TrainConfig  # noqa: E402
 from src.disagreement import disagreement_report, format_markdown  # noqa: E402
 from src.eda import write_eda  # noqa: E402
@@ -172,10 +173,15 @@ def _forest_payload(est):
                 hits = np.where(classes == lab)[0]
                 if len(hits):
                     full[:, hits[0]] = values[:, tc]
+        # Size compaction (exact): node indices/features fit in int32,
+        # and internal-node class values are never read by traversal
+        # (only leaves are returned), so zero them out -- this compresses
+        # far better than storing dense probabilities for every node.
+        full[np.asarray(t.children_left) != -1] = 0.0
         trees.append((
-            np.asarray(t.children_left, dtype=np.int64),
-            np.asarray(t.children_right, dtype=np.int64),
-            np.asarray(t.feature, dtype=np.int64),
+            np.asarray(t.children_left, dtype=np.int32),
+            np.asarray(t.children_right, dtype=np.int32),
+            np.asarray(t.feature, dtype=np.int32),
             np.asarray(t.threshold, dtype=np.float64),
             full,
         ))
@@ -198,8 +204,13 @@ def convert_member(name, est):
                    "weights": np.asarray(est.estimator_weights_, dtype=np.float64)}
         return (name, "adaboost", payload, member_class_idx(est))
     if name == "dlp":
-        payload = {"weights": est.weights_, "center": est.center_,
-                   "scale": est.scale_}
+        # The package forward pass casts these to float32 anyway; store
+        # them in float32 to avoid paying float64 size in the bundle.
+        payload = {"weights": [(np.asarray(W, dtype=np.float32),
+                                 np.asarray(b, dtype=np.float32))
+                                for W, b in est.weights_],
+                   "center": np.asarray(est.center_, dtype=np.float32),
+                   "scale": np.asarray(est.scale_, dtype=np.float32)}
         return (name, "numpy_mlp", payload, member_class_idx(est))
     if name in ("random_forest", "extratrees"):
         return (name, "forest", _forest_payload(est), member_class_idx(est))
@@ -223,6 +234,223 @@ def build_bundle(columns, builder, selected_idx, fitted_members, weights,
         "fallback_label": int(fallback_label),
         "combiner": combiner,
         "labels": list(LABELS),
+    }
+
+
+def _bundle_dump_size(obj, compress) -> int:
+    buf = io.BytesIO()
+    joblib.dump(obj, buf, compress=compress)
+    return int(buf.tell())
+
+
+def _member_dump_sizes(bundle) -> np.ndarray:
+    return np.array([_bundle_dump_size(m, 3) for m in bundle["members"]],
+                    dtype=np.float64)
+
+
+def _spec_without_member(spec, current_names, drop_idx, remaining_weights,
+                         oof_loader, seed, n_jobs, actions):
+    """Combiner spec for the remaining members after dropping one member."""
+    remaining = [n for i, n in enumerate(current_names) if i != drop_idx]
+    if spec is None or len(spec.get("members", [])) != len(current_names):
+        # Spec may be stale after zero-weight pruning (GA voting): rebuild
+        # a consistent flat-voting spec from the remaining bundle weights.
+        w = np.asarray(remaining_weights, dtype=np.float64)
+        w = w / w.sum() if w.sum() > 0 else np.full(len(remaining), 1.0 / len(remaining))
+        return {"kind": "ga_voting", "members": remaining,
+                "weights": [float(x) for x in w],
+                "offsets": [float(x) for x in spec.get("offsets", [0.0, 0.0, 0.0])] if spec else [0.0, 0.0, 0.0]}
+    kind = spec.get("kind")
+    keep = [i for i in range(len(current_names)) if i != drop_idx]
+    if kind == "ga_voting":
+        w = np.asarray(spec["weights"], dtype=np.float64)[keep]
+        w = w / w.sum() if w.sum() > 0 else np.full(len(keep), 1.0 / len(keep))
+        return {"kind": kind, "members": remaining,
+                "weights": [float(x) for x in w],
+                "offsets": [float(x) for x in spec.get("offsets", [0.0, 0.0, 0.0])]}
+    if kind == "grouped_voting":
+        mapping = {old: new for new, old in enumerate(keep)}
+        families, fam_names, fam_weights = [], [], []
+        for idx, fname, fw in zip(spec["families"], spec.get("family_names", [None] * len(spec["families"])),
+                                  spec["weights"]):
+            new_idx = [mapping[i] for i in idx if i != drop_idx]
+            if new_idx:
+                families.append(new_idx)
+                fam_names.append(fname)
+                fam_weights.append(float(fw))
+        fam_weights = np.asarray(fam_weights, dtype=np.float64)
+        if fam_weights.sum() > 0:
+            fam_weights = fam_weights / fam_weights.sum()
+        return {"kind": kind, "members": remaining, "families": families,
+                "family_names": fam_names,
+                "weights": [float(x) for x in fam_weights],
+                "offsets": [float(x) for x in spec.get("offsets", [0.0, 0.0, 0.0])]}
+    if kind in ("stacking_lr", "stacking_lgbm"):
+        if oof_loader is not None:
+            try:
+                oof_by_name, oof_y = oof_loader()
+                plist = [oof_by_name[n] for n in remaining]
+                actions.append(f"refit {kind} combiner without {current_names[drop_idx]}")
+                return fit_combiner(kind, plist, oof_y, remaining,
+                                    seed=seed, n_jobs=n_jobs, refine=False)
+            except Exception as exc:  # never fail packaging for a refit issue
+                actions.append(f"stacking refit failed ({exc}); "
+                               f"falling back to flat voting for the pruned ensemble")
+        else:
+            actions.append(f"no OOF loader for stacking refit; "
+                           f"falling back to flat voting for the pruned ensemble")
+        w = np.asarray(remaining_weights, dtype=np.float64)
+        w = w / w.sum() if w.sum() > 0 else np.full(len(remaining), 1.0 / len(remaining))
+        return {"kind": "ga_voting", "members": remaining,
+                "weights": [float(x) for x in w], "offsets": [0.0, 0.0, 0.0]}
+    return equal_voting_spec(remaining)
+
+
+def write_bundle_within_size(bundle_path, *, columns, builder, selected_idx,
+                             fitted_members, weights, offsets, fallback_label,
+                             temperatures=None, combiner_spec=None,
+                             max_submission_mb=50.0, oof_loader=None,
+                             seed=42, n_jobs=2):
+    """Build the bundle and dump it so the final ZIP can stay <= the cap.
+
+    Order of fallbacks (only as far as needed):
+      1. exact forest/DLP compaction already applied at conversion;
+      2. stronger LZMA bundle compression;
+      3. drop the lowest weight-per-MB member and repeat (stacking
+         combiners are refit on OOF when an ``oof_loader`` is supplied,
+         otherwise the pruned ensemble falls back to flat voting);
+      4. if a single retained member is still too large, keep only the
+         smallest original member.  Raises if even that cannot fit.
+
+    Returns a dict with the (possibly pruned) fitted members, weights,
+    temperatures, offsets, combiner spec, bundle, size and actions taken.
+    The bundle is written to ``bundle_path``.
+    """
+    bundle_path = Path(bundle_path)
+    max_bytes_total = int(float(max_submission_mb) * 1e6)
+    if max_bytes_total <= 0:
+        raise ValueError("max_submission_mb must be positive")
+    margin = min(2_000_000, int(0.04 * max_bytes_total))
+    target_bytes = max(1, max_bytes_total - margin)
+
+    fitted = list(fitted_members)
+    if not fitted:
+        raise ValueError("Cannot write a bundle with no fitted members")
+    weights = (np.ones(len(fitted), dtype=np.float64) if weights is None
+               else np.asarray(weights, dtype=np.float64).copy())
+    temperatures = (np.ones(len(fitted), dtype=np.float64) if temperatures is None
+                    else np.asarray(temperatures, dtype=np.float64).copy())
+    offsets = np.asarray(offsets, dtype=np.float64).copy()
+    spec = combiner_spec
+    original = {name: (est, float(temperatures[i]))
+                for i, (name, est) in enumerate(fitted)}
+    actions, pruned = [], []
+    compress_used, size_bytes, bundle = 3, None, None
+    used_smallest_fallback = False
+
+    for _attempt in range(len(fitted) + 3):
+        bundle = build_bundle(columns, builder, selected_idx, fitted, weights,
+                              offsets, fallback_label,
+                              temperatures=temperatures, combiner=spec)
+        size3 = _bundle_dump_size(bundle, 3)
+        if size3 <= target_bytes:
+            compress_used, size_bytes = 3, size3
+            break
+        size_lzma = None
+        if size3 <= 1.6 * target_bytes:  # LZMA: worth trying when close
+            size_lzma = _bundle_dump_size(bundle, ("lzma", 6))
+            if size_lzma <= target_bytes:
+                compress_used, size_bytes = ("lzma", 6), size_lzma
+                actions.append(
+                    f"LZMA bundle compression used ({size3 / 1e6:.1f} -> "
+                    f"{size_lzma / 1e6:.1f} MB) to meet the size cap")
+                break
+        over_mb = (size_lzma if size_lzma is not None else size3) / 1e6
+
+        if len(fitted) == 1:
+            if used_smallest_fallback:
+                raise RuntimeError(
+                    f"Single-member bundle {fitted[0][0]} is still "
+                    f"{over_mb:.1f} MB > {target_bytes / 1e6:.1f} MB target. "
+                    f"Reduce that member (fewer estimators/depth) or raise "
+                    f"--max-submission-mb.")
+            # Last resort: keep only the smallest original member.
+            orig_sizes = {name: _bundle_dump_size(convert_member(name, est), 3)
+                          for name, (est, _t) in original.items()}
+            smallest = min(orig_sizes, key=orig_sizes.get)
+            if smallest == fitted[0][0]:
+                raise RuntimeError(
+                    f"Smallest member {smallest} still gives a "
+                    f"{over_mb:.1f} MB bundle > {target_bytes / 1e6:.1f} MB "
+                    f"target. Reduce member size or raise --max-submission-mb.")
+            used_smallest_fallback = True
+            est, temp = original[smallest]
+            actions.append(
+                f"retained only smallest member {smallest} to meet the size cap")
+            pruned.extend(n for n in original if n != smallest and n not in pruned)
+            fitted = [(smallest, est)]
+            weights = np.ones(1, dtype=np.float64)
+            temperatures = np.array([temp], dtype=np.float64)
+            offsets = np.zeros(3, dtype=np.float64)
+            spec = equal_voting_spec([smallest])
+            continue
+
+        names = [n for n, _ in fitted]
+        try:
+            importance = np.asarray(expanded_weights(spec, names), dtype=np.float64)
+        except Exception:
+            importance = weights.copy()
+        if importance.shape != (len(names),) or not np.isfinite(importance).all():
+            importance = weights.copy()
+        sizes = _member_dump_sizes(bundle)
+        density = importance / (sizes / 1e6 + 0.05)  # value per MB
+        drop = int(np.argmin(density))
+        keep = [i for i in range(len(names)) if i != drop]
+        remaining_names = [names[i] for i in keep]
+        remaining_weights = weights[keep].copy()
+        if remaining_weights.sum() > 0:
+            remaining_weights = remaining_weights / remaining_weights.sum()
+        new_spec = _spec_without_member(spec, names, drop, remaining_weights,
+                                        oof_loader, seed, n_jobs, actions)
+        actions.append(
+            f"dropped member {names[drop]} for the {float(max_submission_mb):.0f} MB "
+            f"cap (bundle was {over_mb:.1f} MB; member ~{sizes[drop] / 1e6:.1f} MB)")
+        pruned.append(names[drop])
+        fitted = [fitted[i] for i in keep]
+        temperatures = temperatures[keep]
+        weights = remaining_weights
+        spec = new_spec
+        if spec.get("kind") in ("ga_voting", "grouped_voting"):
+            ew = np.asarray(expanded_weights(spec, remaining_names), dtype=np.float64)
+            if ew.sum() > 0:
+                weights = ew / ew.sum()
+            offsets = np.asarray(spec.get("offsets", offsets), dtype=np.float64)
+        elif spec.get("kind") in ("stacking_lr", "stacking_lgbm"):
+            weights = np.full(len(remaining_names), 1.0 / len(remaining_names))
+            offsets = np.zeros(3, dtype=np.float64)
+    else:
+        raise RuntimeError("Could not fit the bundle under the size cap")
+
+    bundle_path.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(bundle, bundle_path, compress=compress_used)
+    size_bytes = int(bundle_path.stat().st_size)
+    if size_bytes > target_bytes:
+        raise RuntimeError(
+            f"Written bundle {bundle_path} is {size_bytes / 1e6:.1f} MB, above "
+            f"the {target_bytes / 1e6:.1f} MB target for a "
+            f"{float(max_submission_mb):.1f} MB submission ZIP")
+    return {
+        "bundle": bundle,
+        "fitted_members": fitted,
+        "weights": weights,
+        "temperatures": temperatures,
+        "offsets": offsets,
+        "combiner_spec": spec,
+        "size_mb": size_bytes / 1e6,
+        "compress": compress_used,
+        "actions": actions,
+        "pruned_members": pruned,
+        "target_mb": target_bytes / 1e6,
     }
 
 
@@ -253,6 +481,8 @@ def main():
                     default="auto", help="ensemble combiner (auto = meta-CV picks)")
     ap.add_argument("--preset", choices=["server", "workstation"], default="server",
                     help="workstation = all cores + larger caps (i9/32GB); server = 2-core budget")
+    ap.add_argument("--max-submission-mb", type=float, default=None,
+                    help="hard cap for the final submission ZIP (default: 50 MB)")
     ap.add_argument("--zip-dir", type=Path, default=ROOT / "submissions",
                     help="directory for versioned submission ZIPs")
     ap.add_argument("--no-zip", action="store_true", help="skip versioned ZIP + registry")
@@ -275,6 +505,8 @@ def main():
         cfg.ga_feature_gens = int(args.ga_feature_gens)
     if args.ga_parsimony is not None:
         cfg.ga_parsimony = float(args.ga_parsimony)
+    if args.max_submission_mb is not None:
+        cfg.max_submission_mb = float(args.max_submission_mb)
     t_start = time.time()
     args.reports.mkdir(parents=True, exist_ok=True)
     summary = {"config": vars(cfg), "members": list(cfg.members)}
@@ -569,14 +801,35 @@ def main():
         weights = weights_arr[keep_mask]
         weights = weights / weights.sum()
         temperatures = temperatures[keep_mask]
-    bundle = build_bundle(columns, bundle_builder, selected_idx, fitted_final,
-                          weights, offsets, fallback_label,
-                          temperatures=temperatures, combiner=combiner_spec)
+    bundle_path = artifacts / "bundle.joblib"
+    _size_info = write_bundle_within_size(
+        bundle_path, columns=columns, builder=bundle_builder,
+        selected_idx=selected_idx, fitted_members=fitted_final,
+        weights=weights, offsets=offsets, fallback_label=fallback_label,
+        temperatures=temperatures, combiner_spec=combiner_spec,
+        max_submission_mb=cfg.max_submission_mb,
+        oof_loader=(lambda: (oof_probs, y_tr_fit)),
+        seed=cfg.seed, n_jobs=cfg.n_jobs)
+    fitted_final = _size_info["fitted_members"]
+    weights = _size_info["weights"]
+    temperatures = _size_info["temperatures"]
+    offsets = _size_info["offsets"]
+    combiner_spec = _size_info["combiner_spec"]
+    size_mb = _size_info["size_mb"]
+    if _size_info["pruned_members"]:
+        _prev_pruned = list(summary.get("pruned_members", []))
+        summary["pruned_members"] = _prev_pruned + _size_info["pruned_members"]
+    summary["size_enforcement"] = {
+        "max_submission_mb": cfg.max_submission_mb,
+        "bundle_size_mb": size_mb,
+        "bundle_compress": str(_size_info["compress"]),
+        "actions": _size_info["actions"],
+        "pruned_members": _size_info["pruned_members"],
+    }
+    for _act in _size_info["actions"]:
+        log(f"Size cap ({cfg.max_submission_mb:.0f} MB): {_act}")
     if ensure_catboost_requirement(out, [n for n, _ in fitted_final]):
         log("Added catboost pin to package requirements.txt")
-    bundle_path = artifacts / "bundle.joblib"
-    joblib.dump(bundle, bundle_path, compress=3)
-    size_mb = bundle_path.stat().st_size / 1e6
     log(f"Package written to {out} (bundle {size_mb:.1f} MB)")
 
     # Per-row parity + latency through the packaged Model.
@@ -629,11 +882,15 @@ def main():
             n_members=len(fitted_final), combiner_kind=combiner_spec["kind"],
             fingerprint=run_fp)
         zip_dir = Path(args.zip_dir)
-        zip_path = write_submission_zip(out, zip_dir / f"{run_name}.zip")
+        zip_path = write_submission_zip(out, zip_dir / f"{run_name}.zip",
+                                        max_mb=cfg.max_submission_mb)
+        zip_size_mb = zip_path.stat().st_size / 1e6
+        summary["submission_zip_size_mb"] = zip_size_mb
         append_run_registry(zip_dir, {
             "run_name": run_name,
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
             "zip_name": zip_path.name,
+            "zip_size_mb": round(zip_size_mb, 2),
             "combiner": combiner_spec["kind"],
             "preset": cfg.preset,
             "n_members": len(fitted_final),

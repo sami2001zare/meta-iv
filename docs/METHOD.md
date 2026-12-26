@@ -246,7 +246,16 @@ if that ever became a concern, drop `xgboost` via `--members` and
 retrain (step 6) without it.
 
 Server limits (guide): 2 CPU cores, 4 GB RAM, ZIP ≤ 200 MB, all 52,908
-test rows within 20 minutes, one row per `update()` call.
+test rows within 20 minutes, one row per `update()` call. Our own
+submission requirement is stricter: **the final ZIP must be ≤ 50 MB**
+(`--max-submission-mb`, default 50). Packaging enforces this
+automatically: forest payloads are stored compactly (int32 indices,
+zeroed internal-node values — exact for traversal), the bundle falls
+back to LZMA compression if needed, and only then are lowest
+value-per-MB members dropped (stacking combiners are refit on OOF;
+see `write_bundle_within_size` in `src/train.py`). The ZIP writer
+re-checks the cap and refuses to register an oversize file. Actions
+taken are recorded in the training summary (`size_enforcement`).
 
 Fast paths in the packaged model (all verified bit-exact vs sklearn):
 
@@ -261,8 +270,9 @@ Measured end-to-end on synthetic data (quick config): 2.3 ms/row
 including the harness-style per-row DataFrame slicing ⇒ ≈2 minutes for
 52,908 rows. `update()` never raises: any failure returns the stored
 majority-class fallback (an exception, even in warm-up, rejects a
-submission). Check `bundle_size_mb` in the training summary; if it
-approaches 200 MB, reduce RF trees/depth or LightGBM estimators.
+submission). Check `bundle_size_mb` / `submission_zip_size_mb` in the
+training summary; packaging already guarantees the 50 MB cap above
+(dropping members only as a last resort, with each drop logged).
 
 Pickle-version hygiene: train with `requirements-training.txt`
 (Python 3.12, same sklearn/lightgbm versions as the package pins) so

@@ -421,6 +421,68 @@ def test_naming_zip_registry_and_preset():
     assert cfg.n_jobs == -1 and cfg.rf_max_rows >= 300_000 and cfg.oof_splits == 5
     assert cfg.ga_feature_pop == 20 and cfg.ga_feature_gens == 20
     assert cfg.ga_parsimony == 2e-5
+    assert cfg.max_submission_mb == 50.0
+
+
+def test_submission_size_cap_prunes_and_guards_zip():
+    """Bundle writer enforces the MB cap; ZIP writer refuses oversize files."""
+    import shutil
+    from src.combiner import equal_voting_spec
+    from src.models import make_member
+    from src.naming import write_submission_zip
+    from src.train import build_bundle, write_bundle_within_size
+
+    df = make_synthetic(n=2000, p=12, seed=31)
+    cols = [c for c in df.columns if c != "label"]
+    Xraw = df[cols].to_numpy(dtype=np.float32)
+    y = df["label"].to_numpy()
+    b = RowFeatureBuilder(n_interaction_pairs=0, use_interactions=False)
+    b.fit(Xraw, y, feature_names=cols)
+    Z = b.transform(Xraw)
+    fitted = []
+    for name in ("lgbm_a", "random_forest", "logreg"):
+        est = make_member(name, seed=3, n_jobs=2, level="fast")
+        est.fit(Z, y)
+        fitted.append((name, est))
+
+    # Exact forest compaction: int32 indices, zeroed internal-node values.
+    bundle0 = build_bundle(
+        cols, b, np.arange(Z.shape[1]), fitted, [1 / 3] * 3, [0, 0, 0], 0,
+        combiner=equal_voting_spec([n for n, _ in fitted]))
+    forest = [m for m in bundle0["members"] if m[0] == "random_forest"][0]
+    for cl, cr, feat, thr, val in forest[2]["trees"][:3]:
+        assert cl.dtype == np.int32 and feat.dtype == np.int32
+        assert np.all(val[cl != -1] == 0.0)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        info = write_bundle_within_size(
+            tmp / "bundle.joblib", columns=cols, builder=b,
+            selected_idx=np.arange(Z.shape[1]), fitted_members=fitted,
+            weights=[1 / 3] * 3, offsets=[0, 0, 0], fallback_label=0,
+            temperatures=[1.0, 1.0, 1.0],
+            combiner_spec=equal_voting_spec([n for n, _ in fitted]),
+            max_submission_mb=0.2, seed=3, n_jobs=2)
+        assert info["size_mb"] <= 0.2
+        assert info["pruned_members"], "tiny cap should force pruning/LZMA"
+        assert 1 <= len(info["fitted_members"]) < 3
+        assert [n for n, _ in info["fitted_members"]] == \
+               [m[0] for m in info["bundle"]["members"]]
+
+        pkg = tmp / "pkg"
+        (pkg / "artifacts").mkdir(parents=True)
+        for fname in ("model.py", "manifest.json", "requirements.txt"):
+            shutil.copyfile(ROOT / "submission" / fname, pkg / fname)
+        shutil.copyfile(tmp / "bundle.joblib", pkg / "artifacts" / "bundle.joblib")
+        zip_path = write_submission_zip(pkg, tmp / "ok.zip", max_mb=0.2)
+        assert zip_path.stat().st_size / 1e6 <= 0.2
+
+        raised = False
+        try:
+            write_submission_zip(pkg, tmp / "big.zip", max_mb=0.001)
+        except ValueError:
+            raised = True
+        assert raised
 
 
 def test_stepwise_pipeline_checkpoint_reuse():
@@ -536,6 +598,7 @@ ALL = [
     test_pair_screening_planted_interaction,
     test_combiner_framework_and_package_parity,
     test_naming_zip_registry_and_preset,
+    test_submission_size_cap_prunes_and_guards_zip,
     test_stepwise_pipeline_checkpoint_reuse,
     test_end_to_end_quick_package,
 ]

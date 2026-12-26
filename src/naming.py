@@ -22,6 +22,7 @@ from datetime import datetime
 from pathlib import Path
 
 CATBOOST_PIN = "catboost==1.2.8"
+DEFAULT_MAX_SUBMISSION_MB = 50.0
 
 
 def fingerprint_of(obj) -> str:
@@ -36,7 +37,18 @@ def submission_run_name(*, seed, final_fit, n_members, combiner_kind,
             f"{combiner_kind}_{fingerprint[:6]}")
 
 
-def write_submission_zip(package_dir: Path, zip_path: Path) -> Path:
+def submission_zip_size_mb(zip_path: Path) -> float:
+    return Path(zip_path).stat().st_size / 1e6
+
+
+def write_submission_zip(package_dir: Path, zip_path: Path,
+                         max_mb: float = DEFAULT_MAX_SUBMISSION_MB) -> Path:
+    """Write the submission ZIP and enforce the maximum final size.
+
+    The bundle is written by training code to fit under the cap (with a
+    margin); this is the last-line guard so an oversize ZIP is never
+    silently produced/registered.
+    """
     package_dir = Path(package_dir)
     zip_path = Path(zip_path)
     zip_path.parent.mkdir(parents=True, exist_ok=True)
@@ -44,10 +56,17 @@ def write_submission_zip(package_dir: Path, zip_path: Path) -> Path:
              package_dir / "requirements.txt",
              package_dir / "artifacts" / "bundle.joblib"]
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED,
-                         compresslevel=1) as z:
+                         compresslevel=9) as z:
         for f in files:
             arc = str(f.relative_to(package_dir))
             z.write(f, arcname=arc)
+    if max_mb is not None and float(max_mb) > 0:
+        size_mb = submission_zip_size_mb(zip_path)
+        if size_mb > float(max_mb):
+            raise ValueError(
+                f"Submission ZIP {zip_path} is {size_mb:.1f} MB, above the "
+                f"{float(max_mb):.1f} MB limit. Reduce members/estimators "
+                f"(or raise --max-submission-mb) and rerun packaging.")
     return zip_path
 
 

@@ -68,6 +68,7 @@ from src.scoring_fast import (  # noqa: E402
 )
 from src.train import (  # noqa: E402
     build_bundle, fit_member, load_data, stratified_subsample_idx,
+    write_bundle_within_size,
 )
 
 
@@ -104,6 +105,8 @@ def build_cfg(args) -> TrainConfig:
         cfg.ga_feature_gens = int(args.ga_feature_gens)
     if getattr(args, "ga_parsimony", None) is not None:
         cfg.ga_parsimony = float(args.ga_parsimony)
+    if getattr(args, "max_submission_mb", None) is not None:
+        cfg.max_submission_mb = float(args.max_submission_mb)
     return cfg
 
 
@@ -133,6 +136,8 @@ def add_common_arguments(parser):
                         default="auto", help="ensemble combiner (auto = meta-CV picks)")
     parser.add_argument("--preset", choices=["server", "workstation"], default="server",
                         help="workstation = all cores + larger caps (i9/32GB)")
+    parser.add_argument("--max-submission-mb", type=float, default=None,
+                        help="hard cap for the final submission ZIP (default: 50 MB)")
     parser.add_argument("--zip-dir", type=Path, default=ROOT / "submissions",
                         help="directory for versioned submission ZIPs")
     parser.add_argument("--no-zip", action="store_true", help="skip versioned ZIP + registry")
@@ -705,17 +710,33 @@ def stage_final(args) -> dict:
         src_f, dst_f = template / fname, out / fname
         if src_f.resolve() != dst_f.resolve():
             shutil.copyfile(src_f, dst_f)
-    bundle = build_bundle(columns, bundle_builder, selected_idx, fitted_final,
-                          weights, offsets, fallback_label,
-                          temperatures=temperatures, combiner=combiner_spec)
+    def _oof_loader():
+        # Tempered OOF probs for a possible stacking refit during size pruning.
+        y_oof = np.load(work / "y_train.npy")
+        with np.load(work / "oof_probs.npz") as _z:
+            raw = {k: _z[k].astype(np.float64) for k in members}
+        return ({k: temper_probs(v, float(temps_map.get(k, 1.0)))
+                 for k, v in raw.items()}, y_oof)
+
+    bundle_path = artifacts / "bundle.joblib"
+    _size_info = write_bundle_within_size(
+        bundle_path, columns=columns, builder=bundle_builder,
+        selected_idx=selected_idx, fitted_members=fitted_final,
+        weights=weights, offsets=offsets, fallback_label=fallback_label,
+        temperatures=temperatures, combiner_spec=combiner_spec,
+        max_submission_mb=cfg.max_submission_mb, oof_loader=_oof_loader,
+        seed=cfg.seed, n_jobs=cfg.n_jobs)
+    fitted_final = _size_info["fitted_members"]
+    weights = _size_info["weights"]
+    temperatures = _size_info["temperatures"]
+    offsets = _size_info["offsets"]
+    combiner_spec = _size_info["combiner_spec"]
+    size_mb = _size_info["size_mb"]
+    pruned = pruned + _size_info["pruned_members"]
+    for _act in _size_info["actions"]:
+        log(f"Size cap ({cfg.max_submission_mb:.0f} MB): {_act}")
     if ensure_catboost_requirement(out, [n for n, _ in fitted_final]):
         log("Added catboost pin to package requirements.txt")
-    bundle_path = artifacts / "bundle.joblib"
-    joblib.dump(bundle, bundle_path, compress=3)
-    size_mb = bundle_path.stat().st_size / 1e6
-    if size_mb > 180:
-        log(f"WARNING bundle is {size_mb:.0f} MB -- close to the 200 MB "
-            "ZIP limit. Reduce RF/ExtraTrees size or LightGBM estimators.")
     log(f"Package written to {out} (bundle {size_mb:.1f} MB)")
 
     # Per-row parity + latency through the packaged Model.
@@ -745,6 +766,9 @@ def stage_final(args) -> dict:
     parity = float(np.mean(np.array(pkg_pred) == ref_pred))
     package_info = {
         "fingerprint": final_fp, "bundle_size_mb": size_mb,
+        "max_submission_mb": cfg.max_submission_mb,
+        "bundle_compress": str(_size_info["compress"]),
+        "size_actions": _size_info["actions"],
         "label_parity_vs_inmemory": parity,
         "mean_latency_ms_per_row": latency_ms,
         "estimated_52908_row_latency_s": latency_ms * 52908 / 1000.0,
@@ -757,11 +781,15 @@ def stage_final(args) -> dict:
             n_members=len(fitted_final), combiner_kind=combiner_spec["kind"],
             fingerprint=final_fp)
         zip_dir = Path(getattr(args, "zip_dir", ROOT / "submissions"))
-        zip_path = write_submission_zip(out, zip_dir / f"{run_name}.zip")
+        zip_path = write_submission_zip(out, zip_dir / f"{run_name}.zip",
+                                        max_mb=cfg.max_submission_mb)
+        zip_size_mb = zip_path.stat().st_size / 1e6
+        package_info["submission_zip_size_mb"] = zip_size_mb
         append_run_registry(zip_dir, {
             "run_name": run_name,
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
             "zip_name": zip_path.name,
+            "zip_size_mb": round(zip_size_mb, 2),
             "combiner": combiner_spec["kind"],
             "preset": cfg.preset,
             "n_members": len(fitted_final),
