@@ -192,6 +192,13 @@ Which is best *for this problem* is decided empirically per run:
 voting, stacking-LR, stacking-GBDT) on 4/5 of the OOF rows and scores
 it on the held-out fifth (5-fold meta-CV), and `--combiner auto`
 (default) picks the winner; the winner is then refit on all OOF rows.
+Because the training rows are shuffled while the hidden test is a
+separate period, plain shuffled meta-CV overstates whichever combiner
+best fits the *training* regime; so the folds are **regime-grouped**
+(`regime_groups`: KMeans clusters over robust-scaled selected
+features, `StratifiedGroupKFold`), scoring combination rules on
+unseen regions of the feature space, and `choose_combiner` prefers
+the robust grouped/GA voting when a stacker leads by less than 0.002.
 Stacking usually has the edge when members are diverse and OOF data
 is plentiful (ours is ~250k rows for a 30-feature meta-problem), but
 it can also learn combination rules that shift with the test period;

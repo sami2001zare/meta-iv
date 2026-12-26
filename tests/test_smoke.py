@@ -450,6 +450,43 @@ def test_combiner_framework_and_package_parity():
             assert np.array_equal(np.array(preds), ref_labels), kind
 
 
+def test_regime_grouped_combiner_selection():
+    from src.combiner import choose_combiner, evaluate_combiners, regime_groups
+
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(3000, 12))
+    X[:1500, 0] += 3.0  # crude two-regime shift
+    g1 = regime_groups(X, seed=1)
+    g2 = regime_groups(X, seed=1)
+    assert np.array_equal(g1, g2)  # deterministic
+    assert len(g1) == 3000 and 2 <= len(np.unique(g1)) <= 16
+
+    # Near-tie: robust grouped voting beats a marginally better stacker.
+    ev = {k: {"cv_score": v} for k, v in {
+        "grouped_voting": 0.700, "ga_voting": 0.699, "stacking_lr": 0.701,
+        "stacking_lgbm": 0.690, "equal_voting": 0.695}.items()}
+    assert choose_combiner(ev) == "grouped_voting"
+    ev["stacking_lr"] = {"cv_score": 0.720}  # clear stacking win still wins
+    assert choose_combiner(ev) == "stacking_lr"
+    ev_equal = {k: {"cv_score": v} for k, v in {
+        "grouped_voting": 0.700, "ga_voting": 0.700, "stacking_lr": 0.700,
+        "stacking_lgbm": 0.690, "equal_voting": 0.710}.items()}
+    assert choose_combiner(ev_equal) == "ga_voting"
+
+    y = rng.choice([-1, 0, 1], size=3000, p=[0.25, 0.5, 0.25])
+    probs = []
+    for skill in (0.6, 0.4):
+        logits = rng.normal(0, 1, size=(3000, 3))
+        logits[np.arange(3000), to_codes(y)] += skill * 3
+        e = np.exp(logits - logits.max(axis=1, keepdims=True))
+        probs.append(e / e.sum(axis=1, keepdims=True))
+    evals = evaluate_combiners(probs, y, ["lgbm_a", "logreg"], seed=3,
+                               n_jobs=2, ga_pop=8, ga_gens=6, groups=g1)
+    assert set(evals) == {"equal_voting", "ga_voting", "grouped_voting",
+                          "stacking_lr", "stacking_lgbm"}
+    assert all(0.0 <= v["cv_score"] <= 1.0 for v in evals.values())
+
+
 def test_naming_zip_registry_and_preset():
     import zipfile
     from datetime import datetime
@@ -663,6 +700,7 @@ ALL = [
     test_temperature_scaling_improves_nll,
     test_pair_screening_planted_interaction,
     test_combiner_framework_and_package_parity,
+    test_regime_grouped_combiner_selection,
     test_naming_zip_registry_and_preset,
     test_submission_size_cap_prunes_and_guards_zip,
     test_stepwise_pipeline_checkpoint_reuse,

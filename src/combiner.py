@@ -31,7 +31,8 @@ from __future__ import annotations
 import numpy as np
 import lightgbm as lgb
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import StratifiedKFold
+from sklearn.cluster import KMeans
+from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 from sklearn.preprocessing import RobustScaler
 
 from .ga import optimize_ensemble_weights
@@ -217,15 +218,96 @@ def _score_spec(spec, member_probs_list, y_code):
     return fast_score_codes(y_code, pred)["score"]
 
 
+def regime_groups(X, *, seed=42, n_clusters=16, fit_rows=20000):
+    """Unsupervised regime clusters for grouped validation.
+
+    Rows are shuffled, so no time split exists -- but the hidden test is a
+    separate period, i.e. a distribution shift.  Clustering robust-scaled
+    selected features gives pseudo-regimes; evaluating combiners with
+    ``StratifiedGroupKFold`` over these groups scores how a combiner
+    generalizes to *unseen* regimes instead of the same shuffled mixture,
+    which penalises brittle stackers/weights tuned to one period.
+    Deterministic for a fixed seed.  Returns one group id per row.
+    """
+    X = np.asarray(X)
+    n = int(len(X))
+    if n == 0:
+        return np.empty(0, dtype=int)
+    rng = np.random.default_rng(seed + 4242)
+    fit_idx = (rng.choice(n, size=min(fit_rows, n), replace=False)
+               if n > fit_rows else np.arange(n))
+    Xfit = np.nan_to_num(np.asarray(X[fit_idx], dtype=np.float64),
+                         nan=0.0, posinf=0.0, neginf=0.0)
+    center = np.median(Xfit, axis=0)
+    q25, q75 = np.quantile(Xfit, [0.25, 0.75], axis=0)
+    scale = np.asarray(q75 - q25, dtype=np.float64)
+    scale[~(scale > 0)] = 1.0
+
+    def _scale(A):
+        Z = (np.asarray(A, dtype=np.float64) - center) / scale
+        return np.clip(np.nan_to_num(Z, nan=0.0, posinf=0.0, neginf=0.0), -8.0, 8.0)
+
+    Zfit = _scale(Xfit)
+    k = int(max(2, min(n_clusters, max(2, len(Zfit) // 20)))) if len(Zfit) >= 40 else 1
+    if k < 2:
+        return np.zeros(n, dtype=int)
+    km = KMeans(n_clusters=k, n_init=4, random_state=int(seed)).fit(Zfit)
+    centroids = np.asarray(km.cluster_centers_, dtype=np.float64)
+    c_norm = np.sum(centroids * centroids, axis=1)
+    groups = np.empty(n, dtype=int)
+    for s in range(0, n, 10000):
+        Z = _scale(X[s:s + 10000])
+        d2 = (np.sum(Z * Z, axis=1, keepdims=True) + c_norm[None, :]
+              - 2.0 * (Z @ centroids.T))
+        groups[s:s + len(Z)] = np.argmin(d2, axis=1)
+    return groups
+
+
+def choose_combiner(evals, *, epsilon=0.002):
+    """Pick the combiner kind from meta-CV scores, preferring robust kinds.
+
+    Within ``epsilon`` of the best score, simpler/more robust combiners
+    win (grouped voting, then GA voting, then stacking): negligible
+    random-CV gains from a stacker are exactly what tends to evaporate
+    under period shift.  ``equal_voting`` maps to its GA counterpart.
+    """
+    if not evals:
+        return "ga_voting"
+    best = max(v["cv_score"] for v in evals.values())
+    for cand in ("grouped_voting", "ga_voting", "stacking_lr",
+                 "stacking_lgbm", "equal_voting"):
+        if cand in evals and evals[cand]["cv_score"] >= best - float(epsilon):
+            return "ga_voting" if cand == "equal_voting" else cand
+    chosen = max(evals, key=lambda k: evals[k]["cv_score"])
+    return "ga_voting" if chosen == "equal_voting" else chosen
+
+
 def evaluate_combiners(member_probs_list, y_labels, members, *, seed=42,
-                       n_jobs=2, ga_pop=12, ga_gens=15, n_splits=5):
-    """Meta-CV: refit each candidate combiner per fold on OOF rows."""
+                       n_jobs=2, ga_pop=12, ga_gens=15, n_splits=5, groups=None):
+    """Meta-CV: refit each candidate combiner per fold on OOF rows.
+
+    If ``groups`` (regime cluster ids, see ``regime_groups``) are supplied,
+    folds are grouped so a combiner is scored on unseen regimes;
+    otherwise plain stratified folds are used.
+    """
     y = np.asarray(y_labels)
     y_code = to_codes(y)
     candidates = ["equal_voting"] + COMBINER_KINDS
     fold_scores = {c: [] for c in candidates}
-    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed + 9999)
-    for f_tr, f_va in skf.split(np.zeros(len(y)), y):
+    splits = None
+    if groups is not None:
+        groups = np.asarray(groups)
+        if len(groups) == len(y) and len(np.unique(groups)) >= n_splits:
+            try:
+                splits = list(StratifiedGroupKFold(
+                    n_splits=n_splits, shuffle=True,
+                    random_state=seed + 9999).split(np.zeros(len(y)), y, groups))
+            except Exception:
+                splits = None
+    if splits is None:
+        skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed + 9999)
+        splits = list(skf.split(np.zeros(len(y)), y))
+    for f_tr, f_va in splits:
         tr_probs = [p[f_tr] for p in member_probs_list]
         va_probs = [p[f_va] for p in member_probs_list]
         y_tr_labels = y[f_tr]

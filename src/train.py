@@ -48,7 +48,7 @@ if str(ROOT) not in sys.path:
 
 from ea_sdk.metrics import evaluate as sdk_evaluate  # noqa: E402
 from src.calibration import fit_temperatures, temper_member_probs, temper_probs  # noqa: E402
-from src.combiner import apply_combiner, equal_voting_spec, evaluate_combiners, expanded_weights, fit_combiner  # noqa: E402
+from src.combiner import apply_combiner, choose_combiner, equal_voting_spec, evaluate_combiners, expanded_weights, fit_combiner, regime_groups  # noqa: E402
 from src.config import TrainConfig  # noqa: E402
 from src.disagreement import disagreement_report, format_markdown  # noqa: E402
 from src.eda import write_eda  # noqa: E402
@@ -677,15 +677,15 @@ def main():
         offsets = np.zeros(3)
         summary["combiner"] = {"kind": "equal_voting", "skipped": True}
     else:
-        log(f"Evaluating combiners by meta-CV on OOF (mode={cfg.combiner}) ...")
+        log(f"Evaluating combiners by regime-grouped meta-CV on OOF (mode={cfg.combiner}) ...")
+        _groups = regime_groups(X_tr, seed=cfg.seed)
+        log(f"Regime groups for combiner CV: {len(np.unique(_groups))} clusters")
         evals = evaluate_combiners(
             plist_oof, y_tr_fit, list(cfg.members), seed=cfg.seed,
-            n_jobs=cfg.n_jobs,
+            n_jobs=cfg.n_jobs, groups=_groups,
             ga_pop=min(cfg.ga_weight_pop, 12), ga_gens=min(cfg.ga_weight_gens, 15))
         if cfg.combiner == "auto":
-            chosen = max(evals, key=lambda k: evals[k]["cv_score"])
-            if chosen == "equal_voting":
-                chosen = "ga_voting"  # fit the GA version instead of plain mean
+            chosen = choose_combiner(evals)
         else:
             chosen = cfg.combiner
         log("Combiner meta-CV: " + ", ".join(

@@ -50,8 +50,8 @@ if str(ROOT) not in sys.path:
 from ea_sdk.metrics import evaluate as sdk_evaluate  # noqa: E402
 from src.calibration import fit_temperatures, temper_member_probs, temper_probs  # noqa: E402
 from src.combiner import (  # noqa: E402
-    apply_combiner, equal_voting_spec, evaluate_combiners, expanded_weights,
-    fit_combiner,
+    apply_combiner, choose_combiner, equal_voting_spec, evaluate_combiners,
+    expanded_weights, fit_combiner, regime_groups,
 )
 from src.config import TrainConfig  # noqa: E402
 from src.disagreement import disagreement_report, format_markdown  # noqa: E402
@@ -481,7 +481,7 @@ def stage_weights(args) -> dict:
     members = om["members"]
     w_fp = _hash_obj({"oof": om["fingerprint"], "skip": cfg.skip_ga_weights,
                       "pop": cfg.ga_weight_pop, "gens": cfg.ga_weight_gens,
-                      "combiner": cfg.combiner,
+                      "combiner": cfg.combiner, "combiner_cv": "regime-grouped-v1",
                       "quick": cfg.quick, "seed": cfg.seed})
     w_path = work / "ensemble_weights.json"
     if not args.force and w_path.exists() and (work / "combiner.joblib").exists():
@@ -506,14 +506,19 @@ def stage_weights(args) -> dict:
         evals = {}
         method = "equal weights (--no-ga-weights)"
     else:
-        log(f"Evaluating combiners by meta-CV on OOF (mode={cfg.combiner}) ...")
+        log(f"Evaluating combiners by regime-grouped meta-CV on OOF (mode={cfg.combiner}) ...")
+        _sel_idx = np.asarray(_load_selection(work)["selected_idx"], dtype=int)
+        _Xcand = np.load(work / "X_train_candidates.npy", mmap_mode="r")
+        _Xsel = np.asarray(_Xcand[:, _sel_idx], dtype=np.float32)
+        del _Xcand
+        _groups = regime_groups(_Xsel, seed=cfg.seed)
+        del _Xsel
+        log(f"Regime groups for combiner CV: {len(np.unique(_groups))} clusters")
         evals = evaluate_combiners(
-            plist, y, members, seed=cfg.seed, n_jobs=cfg.n_jobs,
+            plist, y, members, seed=cfg.seed, n_jobs=cfg.n_jobs, groups=_groups,
             ga_pop=min(cfg.ga_weight_pop, 12), ga_gens=min(cfg.ga_weight_gens, 15))
         if cfg.combiner == "auto":
-            chosen = max(evals, key=lambda k: evals[k]["cv_score"])
-            if chosen == "equal_voting":
-                chosen = "ga_voting"
+            chosen = choose_combiner(evals)
         else:
             chosen = cfg.combiner
         log("Combiner meta-CV: " + ", ".join(
