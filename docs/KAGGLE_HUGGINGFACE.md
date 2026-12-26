@@ -1,0 +1,113 @@
+# Kaggle & Hugging Face: what they offer, and what fits this project
+
+Evaluation date: 2026-12-25. Every technique below was checked against the
+Benchmark-2 contract:
+
+- 117 anonymized **numeric** features; no text, no categoricals, no timestamps.
+- Rows are shuffled; each prediction uses only its current row + fitted
+  training assets (no cross-row/rolling/groupby-at-inference features).
+- Server package: 2 CPU / 4 GB, 52,908 one-row `update()` calls, final
+  ZIP ≤ 50 MB (our cap), Python 3.12 with pinned requirements.
+
+## Kaggle
+
+### `kagglehub` (datasets / models / competitions download)
+
+Kaggle's Python library downloads Kaggle datasets, models, competition
+data and notebook outputs, including adapters that load a dataset file
+straight into pandas (or a Hugging Face Dataset / Polars frame).
+Modeling value for us: **none directly** — it is data plumbing, not a
+model. No public Kaggle dataset aligns with our anonymized feature space
+or label definition, and pretrained Kaggle Models do not accept our 117
+inputs. **Not adopted** (would add auth/cache dependencies for no gain).
+
+### Competition techniques (notebooks / writeups)
+
+| Technique | Verdict for this project |
+|---|---|
+| Multi-model OOF stacking/blending, seed averaging, hill-climbing weights | **Already adopted independently**: combiner meta-CV (flat GA / grouped / stacking-LR / stacking-GBDT) + per-member temperature calibration |
+| Ratio & interaction features | **Already adopted**: screened product/ratio pairs + GA mask selection |
+| Target/frequency encoding of categorical (combination) columns, groupby aggregations | **Rejected for now**: we have no categorical columns; the numeric analogue (binned target means) must be encoded fold-wise inside OOF to avoid leakage, and groupby-at-inference would violate the row-wise contract |
+| Pseudo-labeling rows/columns | **Rejected**: the hidden test set is unavailable during training (the organizers run our package on it), our training labels are complete, and pseudo-labeling the local holdout would leak the evaluation |
+| Adversarial validation (train vs test drift classifier) | Diagnostic only; hidden test is unavailable, and the local split is shuffled from the same file — no score gain |
+| AutoGluon-generated OOF diversity | **Rejected for the package**: AutoGluon predictors + runtime are heavy and are not in the server requirements; our member set already covers the same GBDT/linear/NN families in a ≤50 MB package |
+| RAPIDS cuDF/cuML GPU feature engineering | **Rejected**: we train on a CPU workstation and serve on CPU; row-wise feature generation is already vectorized numpy |
+
+### Adopted from Kaggle practice: neighbourhood signal
+
+The one Kaggle idea that transfers cleanly is **neighbourhood/kNN
+information** (winners' "pseudo-labels as columns" via kNN). It is
+implemented as the opt-in `centroid_knn` member: robust-scaled training
+rows are subsampled into stratified prototypes *inside each training
+fold* (no cross-fold leakage), and probabilities are smoothed kNN class
+fractions. Enable it with e.g.
+`--members lgbm_a,random_forest,logreg,centroid_knn` (same list in steps
+4–6); the combiner meta-CV decides whether it earns weight, and the
+50 MB cap drops low value-per-MB members first.
+
+## Hugging Face
+
+### Hub / Datasets / Transformers
+
+Hosting and download infrastructure for datasets and pretrained models
+(mostly text/image/audio pipelines). For anonymized tabular numerics
+there is no aligned pretrained model or external dataset to transfer
+from. **Not adopted** as a runtime dependency.
+
+### AutoTrain (tabular AutoML)
+
+AutoTrain's tabular trainers are the familiar sklearn-family models
+(XGBoost, RandomForest, Ridge, LogisticRegression, SVM, ExtraTrees,
+GradientBoosting, AdaBoost, DecisionTree, kNN) with automatic parameter
+tuning, trained on Hugging Face infrastructure. **Not adopted**: we
+already ensemble those families ourselves, inside our own row-wise
+feature builder and package format; uploading the training data to a
+hosted trainer and re-importing a generic sklearn model would lose the
+builder/combiner contract for no modelling gain.
+
+### TabPFN (tabular foundation model)
+
+Prior Labs' TabPFN models (hosted on the HF Hub) are in-context
+transformer learners: they read a labelled context table and predict new
+rows in a forward pass. Published limits scale by generation (v2:
+≤10,000 samples / ≤500 features; v2.5: ≤50,000 samples / ≤2,000
+features; v3: up to ~1M samples / ≤2,000 features), and newer weights
+carry non-commercial license restrictions. **Rejected for the submission
+package**:
+
+- Inference is in-context: every one-row `update()` would attend over the
+  stored context table — incompatible with 52,908 sequential one-row
+  calls on 2 CPUs within ~20 minutes.
+- Weights + a deep-learning runtime do not fit the ≤50 MB ZIP / pinned
+  server requirements.
+- Newer-generation weight licences restrict production/commercial use.
+
+TabPFN remains conceivable only as an *offline teacher* for distillation
+experiments on a local workstation; it is not adopted.
+
+### Time-series foundation models
+
+Models such as Chronos-style forecasters require an ordered history at
+inference. Our contract is one shuffled, anonymized row at a time, so
+they are inapplicable regardless of model quality.
+
+## Bottom line
+
+- **Adopted**: Kaggle-style neighbourhood member (`centroid_knn`, opt-in);
+  everything else transferable (GBDT diversity, OOF stacking, calibration,
+  disagreement analysis) was already in the pipeline.
+- **Rejected**: external datasets/pretrained models (no alignment with the
+  anonymized features), AutoTrain/AutoGluon runtimes (package format),
+  TabPFN in the package (latency/size/license), target encoding and
+  pseudo-labeling (contract/leakage).
+
+## References
+
+- KaggleHub: https://github.com/Kaggle/kagglehub and https://pypi.org/project/kagglehub/
+- Hugging Face AutoTrain tabular docs: https://huggingface.co/docs/autotrain/tabular
+- TabPFN on the HF Hub: https://huggingface.co/Prior-Labs/tabpfn_2_5 and https://huggingface.co/Prior-Labs/tabpfn_3
+- Kaggle winners' techniques (target encoding, pseudo-labeling, AutoGluon OOF):
+  https://www.kaggle.com/competitions/playground-series-s6e8/writeups/233rd-place-solution ,
+  https://www.kaggle.com/c/playground-series-s5e6/discussion/587393 ,
+  https://www.kaggle.com/c/playground-series-s5e8/writeups/4th-place-solution
+- RAPIDS cuDF feature engineering: https://developer.nvidia.com/blog/grandmaster-pro-tip-winning-first-place-in-kaggle-competition-with-feature-engineering-using-nvidia-cudf-pandas/

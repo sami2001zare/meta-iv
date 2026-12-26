@@ -214,7 +214,7 @@ def test_other_algorithms_parity():
     spec.loader.exec_module(mod)
     m = mod.Model.__new__(mod.Model)
     _members = ["xgboost", "histgb", "lgbm_goss", "lgbm_dart",
-                "adaboost", "gnb", "mlp"]
+                "adaboost", "gnb", "mlp", "centroid_knn"]
     if importlib.util.find_spec("catboost") is not None:
         _members.append("catboost")
     for name in _members:
@@ -225,8 +225,8 @@ def test_other_algorithms_parity():
         outs = np.array([m._member_probs(kind, payload, cidx, Z[i:i + 1])[0]
                          for i in range(100)])
         print(f"  {name} ({kind}): maxdiff={np.max(np.abs(outs - ref)):.2e}")
-        # MLP matmul reduction order differs batch-vs-single-row (~1e-7).
-        tol = 1e-6 if name == "mlp" else 1e-9
+        # MLP/kNN matmul reduction order differs batch-vs-single-row (~1e-7).
+        tol = 1e-6 if name in ("mlp", "centroid_knn") else 1e-9
         assert np.max(np.abs(outs - ref)) < tol, name
 
 

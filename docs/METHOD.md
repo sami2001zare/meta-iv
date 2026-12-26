@@ -158,6 +158,7 @@ with `--members` (e.g. `--members lgbm_a,xgboost,adaboost,mlp`):
 | `lda` | linear | ✔ | LDA with shrinkage on RobustScaler pipeline |
 | `gnb` | generative | opt-in | Gaussian naive Bayes (near-zero cost) |
 | `mlp` | neural net | opt-in | MLP (128,) on RobustScaler pipeline, row subsample |
+| `centroid_knn` | neighbourhood | opt-in | Robust-scaled prototype kNN (≤4000 prototypes, k=25, Laplace-smoothed class fractions) — Kaggle-style neighbourhood signal fitted inside each fold; raw prototypes stored lookup-array style in the package |
 
 CatBoost was considered and omitted: it mainly shines on categorical
 features (we have none) and adds a heavy install for the 30-minute

@@ -203,6 +203,14 @@ def convert_member(name, est):
         payload = {"forest": _forest_payload(est),
                    "weights": np.asarray(est.estimator_weights_, dtype=np.float64)}
         return (name, "adaboost", payload, member_class_idx(est))
+    if name == "centroid_knn":
+        payload = {"prototypes": np.asarray(est.prototypes_, dtype=np.float32),
+                   "proto_codes": np.asarray(est.proto_codes_, dtype=np.int32),
+                   "center": np.asarray(est.center_, dtype=np.float64),
+                   "scale": np.asarray(est.scale_, dtype=np.float64),
+                   "n_neighbors": int(est.n_neighbors_),
+                   "n_classes": int(len(est.classes_))}
+        return (name, "centroid_knn", payload, member_class_idx(est))
     if name == "dlp":
         # The package forward pass casts these to float32 anyway; store
         # them in float32 to avoid paying float64 size in the bundle.

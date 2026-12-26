@@ -186,6 +186,28 @@ class Model:
         e = np.exp(logits)
         return (e / e.sum(axis=1, keepdims=True)).astype(np.float64)
 
+    def _centroid_knn_probs(self, payload, X):
+        """Prototype kNN probabilities (mirrors src/models.CentroidKnnClassifier)."""
+        center = np.asarray(payload["center"], dtype=np.float64)
+        scale = np.asarray(payload["scale"], dtype=np.float64)
+        Xs = (np.asarray(X, dtype=np.float64) - center) / scale
+        P = np.asarray(payload["prototypes"], dtype=np.float64)
+        codes = np.asarray(payload["proto_codes"])
+        k = int(payload["n_neighbors"])
+        n_classes = int(payload["n_classes"])
+        d2 = (np.sum(Xs * Xs, axis=1, keepdims=True)
+              + np.sum(P * P, axis=1)[None, :] - 2.0 * (Xs @ P.T))
+        np.maximum(d2, 0.0, out=d2)
+        if k >= P.shape[0]:
+            idx = np.tile(np.arange(P.shape[0]), (Xs.shape[0], 1))
+        else:
+            idx = np.argpartition(d2, kth=k - 1, axis=1)[:, :k]
+        sel = codes[idx]
+        counts = np.zeros((Xs.shape[0], n_classes), dtype=np.float64)
+        for i, row in enumerate(sel):
+            counts[i] = np.bincount(row, minlength=n_classes)
+        return (counts + 1.0) / (k + n_classes)
+
     def _member_probs(self, kind, payload, class_idx, X):
         if kind == "booster":
             proba = np.asarray(payload.predict(X), dtype=np.float64)
@@ -206,6 +228,8 @@ class Model:
             proba = np.asarray(payload.predict(_xgb.DMatrix(X)), dtype=np.float64)
             if proba.ndim == 1:
                 proba = proba.reshape(1, -1)
+        elif kind == "centroid_knn":
+            proba = self._centroid_knn_probs(payload, X)
         elif kind == "numpy_mlp":
             proba = self._numpy_mlp_probs(payload, X)
         elif kind == "forest":

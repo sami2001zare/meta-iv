@@ -69,10 +69,11 @@ LABELS = [-1, 0, 1]
 # Default ensemble (see module docstring for opt-in members).
 MEMBER_NAMES = ["lgbm_a", "lgbm_b", "lgbm_bagged", "xgboost", "histgb", "dlp",
                 "random_forest", "extratrees", "logreg", "lda"]
-OPTIONAL_MEMBERS = ["lgbm_goss", "lgbm_dart", "adaboost", "mlp", "gnb", "catboost"]
+OPTIONAL_MEMBERS = ["lgbm_goss", "lgbm_dart", "adaboost", "mlp", "gnb", "catboost",
+                    "centroid_knn"]
 ALL_MEMBERS = MEMBER_NAMES + OPTIONAL_MEMBERS
 # Members trained on a stratified row subsample (fit_member handles cap).
-SUBSAMPLE_MEMBERS = ("random_forest", "extratrees", "adaboost", "mlp")
+SUBSAMPLE_MEMBERS = ("random_forest", "extratrees", "adaboost", "mlp", "centroid_knn")
 
 
 def make_lgbm_a(seed=42, n_jobs=2, level="full"):
@@ -352,6 +353,97 @@ def make_gnb(seed=42, n_jobs=2, level="full"):
     return GaussianNB(var_smoothing=1e-8)
 
 
+class CentroidKnnClassifier:
+    """Prototype kNN member: Kaggle-style neighbourhood signal, leakage-safe.
+
+    A robust (median/IQR) scaling is fitted on the training rows passed to
+    ``fit`` -- inside each OOF fold by ``fit_member`` -- and a stratified
+    subsample of scaled training rows is stored as prototypes.  Prediction
+    probabilities are Laplace-smoothed kNN class fractions among those
+    prototypes.  This is the fold-safe analogue of Kaggle winners'
+    "pseudo-labels as columns"/kNN features: the information comes only
+    from fitted training assets plus the current row.  Package conversion
+    lives in ``src/train.convert_member`` / ``submission/model.py``.
+    """
+
+    def __init__(self, n_prototypes=4000, n_neighbors=25, seed=42):
+        self.n_prototypes = int(n_prototypes)
+        self.n_neighbors = int(n_neighbors)
+        self.seed = int(seed)
+
+    def _impute(self, X, fit=False):
+        X = np.asarray(X, dtype=np.float64)
+        if fit:
+            with np.errstate(all="ignore"):
+                med = np.nanmedian(np.where(np.isfinite(X), X, np.nan), axis=0)
+            med = np.where(np.isfinite(med), med, 0.0)
+            self._col_median = med
+        return np.where(np.isfinite(X), X, self._col_median)
+
+    def fit(self, X, y):
+        y = np.asarray(y)
+        self.classes_ = np.unique(y)
+        codes = np.searchsorted(self.classes_, y)
+        Xi = self._impute(X, fit=True)
+        self.center_ = np.median(Xi, axis=0)
+        q25, q75 = np.quantile(Xi, [0.25, 0.75], axis=0)
+        scale = np.asarray(q75 - q25, dtype=np.float64)
+        scale[~(scale > 0)] = 1.0
+        self.scale_ = scale
+        Xs = (Xi - self.center_) / self.scale_
+
+        rng = np.random.default_rng(self.seed)
+        chosen_parts = []
+        for c, nc in zip(*np.unique(codes, return_counts=True)):
+            pos = np.where(codes == c)[0]
+            rng.shuffle(pos)
+            take = int(max(1, round(self.n_prototypes * nc / len(y))))
+            chosen_parts.append(pos[:take])
+        chosen = np.concatenate(chosen_parts) if chosen_parts else np.array([], dtype=int)
+        if len(chosen) > self.n_prototypes:
+            chosen = rng.choice(chosen, size=self.n_prototypes, replace=False)
+        elif len(chosen) < self.n_prototypes and len(chosen) < len(y):
+            rest = np.setdiff1d(np.arange(len(y)), chosen)
+            extra = rng.choice(rest, size=min(self.n_prototypes - len(chosen), len(rest)),
+                               replace=False)
+            chosen = np.concatenate([chosen, extra])
+        self.prototypes_ = np.asarray(Xs[chosen], dtype=np.float32)
+        self.proto_codes_ = np.asarray(codes[chosen], dtype=np.int32)
+        self.n_neighbors_ = int(min(self.n_neighbors, len(chosen)))
+        return self
+
+    def predict_proba(self, X):
+        Xi = self._impute(X, fit=False)
+        Xs = (Xi - self.center_) / self.scale_
+        P = np.asarray(self.prototypes_, dtype=np.float64)
+        p_norm = np.sum(P * P, axis=1)
+        n_classes = len(self.classes_)
+        k = int(self.n_neighbors_)
+        out = np.empty((len(Xs), n_classes), dtype=np.float64)
+        for s in range(0, len(Xs), 512):
+            xb = Xs[s:s + 512]
+            d2 = (np.sum(xb * xb, axis=1, keepdims=True) + p_norm[None, :]
+                  - 2.0 * (xb @ P.T))
+            np.maximum(d2, 0.0, out=d2)
+            if k >= P.shape[0]:
+                idx = np.tile(np.arange(P.shape[0]), (len(xb), 1))
+            else:
+                idx = np.argpartition(d2, kth=k - 1, axis=1)[:, :k]
+            sel = self.proto_codes_[idx]
+            counts = np.zeros((len(xb), n_classes), dtype=np.float64)
+            for i, row in enumerate(sel):
+                counts[i] = np.bincount(row, minlength=n_classes)
+            out[s:s + len(xb)] = (counts + 1.0) / (k + n_classes)
+        return out
+
+
+def make_centroid_knn(seed=42, n_jobs=2, level="full"):
+    """Prototype kNN (opt-in): local/neighbourhood diversity member."""
+    if level == "fast":
+        return CentroidKnnClassifier(n_prototypes=1500, n_neighbors=15, seed=seed + 6060)
+    return CentroidKnnClassifier(n_prototypes=4000, n_neighbors=25, seed=seed + 6060)
+
+
 BUILDERS = {
     "lgbm_a": make_lgbm_a,
     "lgbm_b": make_lgbm_b,
@@ -369,6 +461,7 @@ BUILDERS = {
     "mlp": make_mlp,
     "dlp": make_dlp,
     "catboost": make_catboost,
+    "centroid_knn": make_centroid_knn,
 }
 
 
