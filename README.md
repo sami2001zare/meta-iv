@@ -148,6 +148,15 @@ inference-budget notes: [`docs/METHOD.md`](docs/METHOD.md).
 git lfs pull
 conda env create -f environment.yml && conda activate meta-iv
 
+# If the meta-iv env already existed before XGBoost/CatBoost were added,
+# update it (plain `conda env create` will not install the new pins):
+conda env update -n meta-iv -f environment.yml
+conda activate meta-iv
+python -c "import xgboost, catboost, lightgbm; print(xgboost.__version__, catboost.__version__, lightgbm.__version__)"
+# Note: the root requirements.txt is ea_sdk-only and does NOT install
+# lightgbm/xgboost/catboost. For training use environment.yml /
+# requirements-training.txt as above.
+
 # Step by step (each step checkpoints into work/ and is reused on reruns;
 # step 3, the GA feature selection, only needs to run once):
 python scripts/eda.py                                             # step 1: EDA -> reports/

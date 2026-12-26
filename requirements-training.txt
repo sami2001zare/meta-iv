@@ -1,7 +1,12 @@
 # Training environment (Python 3.12 -- same pins the leaderboard server
 # preinstalls, plus LightGBM and pyarrow for the parquet training file).
 # Install via Conda:  conda env create -f environment.yml && conda activate meta-iv
-# (environment.yml wraps this file), or with pip into any Python 3.12 venv.
+# (environment.yml contains the same explicit pins), or with pip into any
+# Python 3.12 venv:
+#   python -m pip install -r requirements-training.txt
+# Do NOT use the repository-root requirements.txt for training: it is the
+# minimal ea_sdk-only file and does not include lightgbm/xgboost/catboost.
+# Keep this file in sync with environment.yml.
 # The submission package carries its own requirements.txt
 # (submission/requirements.txt).
 numpy==2.5.4
@@ -13,3 +18,4 @@ lightgbm==4.6.0
 pyarrow==18.1.0
 xgboost==3.0.5
 catboost==1.2.8
+jsonschema==4.26.0

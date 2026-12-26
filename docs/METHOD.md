@@ -268,6 +268,11 @@ stage re-runs only if its inputs changed (fingerprinted). Conda env:
 git lfs pull                                    # fetch the 248 MB parquet
 conda env create -f environment.yml
 conda activate meta-iv
+# If meta-iv already existed before xgboost/catboost were pinned, update it:
+#   conda env update -n meta-iv -f environment.yml
+#   python -c "import xgboost, catboost; print(xgboost.__version__, catboost.__version__)"
+# (Root requirements.txt is ea_sdk-only; training pins live in
+#  requirements-training.txt / environment.yml.)
 
 python scripts/eda.py                           # step 1: EDA -> reports/
 python scripts/step2_build_features.py          # step 2: builder + candidate cache -> work/

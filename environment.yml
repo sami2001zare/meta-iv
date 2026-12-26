@@ -1,9 +1,17 @@
 # Conda environment for training (Python 3.12).
 #   conda env create -f environment.yml
 #   conda activate meta-iv
-# Exact library pins come from requirements-training.txt (pip section)
-# so trained artifacts match the submission package's requirements.txt
-# (same scikit-learn / lightgbm versions the leaderboard server uses).
+#
+# If the meta-iv environment already exists (created before XGBoost/
+# CatBoost were added), update it instead of creating it again:
+#   conda env update -n meta-iv -f environment.yml
+#   conda activate meta-iv
+#
+# The pip pins below are intentionally explicit (not only
+# "-r requirements-training.txt") so Conda installs XGBoost/CatBoost
+# even when it is invoked from outside the repository root. Keep this
+# list in sync with requirements-training.txt. These are the same
+# scikit-learn / LightGBM versions used by the submission package.
 name: meta-iv
 channels:
   - conda-forge
@@ -12,4 +20,13 @@ dependencies:
   - python=3.12
   - pip
   - pip:
-      - -r requirements-training.txt
+      - numpy==2.5.4
+      - pandas==2.2.3
+      - scikit-learn==1.9.1
+      - scipy==1.18.1
+      - joblib==1.6.0
+      - lightgbm==4.6.0
+      - pyarrow==18.1.0
+      - xgboost==3.0.5
+      - catboost==1.2.8
+      - jsonschema==4.26.0
