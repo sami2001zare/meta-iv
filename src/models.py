@@ -68,12 +68,13 @@ from sklearn.tree import DecisionTreeClassifier
 LABELS = [-1, 0, 1]
 # Default ensemble (see module docstring for opt-in members).
 MEMBER_NAMES = ["lgbm_a", "lgbm_b", "lgbm_bagged", "xgboost", "histgb", "dlp",
-                "random_forest", "extratrees", "logreg", "lda"]
+                "random_forest", "extratrees", "logreg", "lda", "centroid_knn"]
 OPTIONAL_MEMBERS = ["lgbm_goss", "lgbm_dart", "adaboost", "mlp", "gnb", "catboost",
-                    "centroid_knn"]
+                    "tabpfn"]
 ALL_MEMBERS = MEMBER_NAMES + OPTIONAL_MEMBERS
 # Members trained on a stratified row subsample (fit_member handles cap).
-SUBSAMPLE_MEMBERS = ("random_forest", "extratrees", "adaboost", "mlp", "centroid_knn")
+SUBSAMPLE_MEMBERS = ("random_forest", "extratrees", "adaboost", "mlp", "centroid_knn",
+                     "tabpfn")
 
 
 def make_lgbm_a(seed=42, n_jobs=2, level="full"):
@@ -444,6 +445,20 @@ def make_centroid_knn(seed=42, n_jobs=2, level="full"):
     return CentroidKnnClassifier(n_prototypes=4000, n_neighbors=25, seed=seed + 6060)
 
 
+def make_tabpfn(seed=42, n_jobs=2, level="full"):
+    """TabPFN teacher distilled to a deployable student (opt-in, training-only teacher).
+
+    See src/tabpfn_teacher.py: the package ships the HistGB student, never
+    the teacher/torch runtime.  Requires `pip install tabpfn` locally.
+    """
+    from src.tabpfn_teacher import TabPFNDistilledClassifier
+    if level == "fast":
+        return TabPFNDistilledClassifier(max_context_rows=3000, distill_rows=15000,
+                                         student_iters=150, seed=seed + 7777)
+    return TabPFNDistilledClassifier(max_context_rows=8000, distill_rows=40000,
+                                     student_iters=250, seed=seed + 7777)
+
+
 BUILDERS = {
     "lgbm_a": make_lgbm_a,
     "lgbm_b": make_lgbm_b,
@@ -462,6 +477,7 @@ BUILDERS = {
     "dlp": make_dlp,
     "catboost": make_catboost,
     "centroid_knn": make_centroid_knn,
+    "tabpfn": make_tabpfn,
 }
 
 

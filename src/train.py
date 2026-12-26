@@ -203,6 +203,11 @@ def convert_member(name, est):
         payload = {"forest": _forest_payload(est),
                    "weights": np.asarray(est.estimator_weights_, dtype=np.float64)}
         return (name, "adaboost", payload, member_class_idx(est))
+    if name == "tabpfn":
+        # Ship only the distilled student; the TabPFN teacher/context and
+        # its torch runtime never enter the bundle or requirements.
+        payload = {"student": est.student_}
+        return (name, "tabpfn_distilled", payload, member_class_idx(est))
     if name == "centroid_knn":
         payload = {"prototypes": np.asarray(est.prototypes_, dtype=np.float32),
                    "proto_codes": np.asarray(est.proto_codes_, dtype=np.int32),

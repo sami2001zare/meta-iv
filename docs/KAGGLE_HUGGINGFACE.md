@@ -37,12 +37,10 @@ inputs. **Not adopted** (would add auth/cache dependencies for no gain).
 
 The one Kaggle idea that transfers cleanly is **neighbourhood/kNN
 information** (winners' "pseudo-labels as columns" via kNN). It is
-implemented as the opt-in `centroid_knn` member: robust-scaled training
+implemented as the default `centroid_knn` member: robust-scaled training
 rows are subsampled into stratified prototypes *inside each training
 fold* (no cross-fold leakage), and probabilities are smoothed kNN class
-fractions. Enable it with e.g.
-`--members lgbm_a,random_forest,logreg,centroid_knn` (same list in steps
-4–6); the combiner meta-CV decides whether it earns weight, and the
+fractions. The combiner meta-CV decides whether it earns weight, and the
 50 MB cap drops low value-per-MB members first.
 
 ## Hugging Face
@@ -72,18 +70,23 @@ transformer learners: they read a labelled context table and predict new
 rows in a forward pass. Published limits scale by generation (v2:
 ≤10,000 samples / ≤500 features; v2.5: ≤50,000 samples / ≤2,000
 features; v3: up to ~1M samples / ≤2,000 features), and newer weights
-carry non-commercial license restrictions. **Rejected for the submission
-package**:
+carry non-commercial license restrictions. **Adopted as an offline
+teacher only — never shipped in the package**:
 
-- Inference is in-context: every one-row `update()` would attend over the
-  stored context table — incompatible with 52,908 sequential one-row
-  calls on 2 CPUs within ~20 minutes.
-- Weights + a deep-learning runtime do not fit the ≤50 MB ZIP / pinned
-  server requirements.
-- Newer-generation weight licences restrict production/commercial use.
-
-TabPFN remains conceivable only as an *offline teacher* for distillation
-experiments on a local workstation; it is not adopted.
+- Direct inference is in-context: every one-row `update()` would attend
+  over the stored context table — incompatible with 52,908 sequential
+  one-row calls on 2 CPUs within ~20 minutes, and weights + a
+  deep-learning runtime do not fit the ≤50 MB ZIP / pinned requirements.
+- Proper use is distillation (`src/tabpfn_teacher.py`, opt-in member
+  `tabpfn`): on the training machine the teacher is fitted on a
+  stratified context subsample inside each fold, generates soft
+  probabilities for *non-context* training rows, and a deployable
+  multi-output HistGB student is trained to reproduce them from the
+  features alone. Only the student ships; OOF/holdout scoring uses the
+  teacher, final-package parity is measured against the student.
+  Requires the training-only `pip install tabpfn` (pulls torch); CPU
+  inference can be slow, so CPU-only runs should use the fast level or a
+  smaller context.
 
 ### Time-series foundation models
 
@@ -93,12 +96,13 @@ they are inapplicable regardless of model quality.
 
 ## Bottom line
 
-- **Adopted**: Kaggle-style neighbourhood member (`centroid_knn`, opt-in);
-  everything else transferable (GBDT diversity, OOF stacking, calibration,
-  disagreement analysis) was already in the pipeline.
+- **Adopted**: Kaggle-style neighbourhood member (`centroid_knn`, default);
+  TabPFN as an offline teacher distilled into a shippable student
+  (opt-in `tabpfn`); everything else transferable (GBDT diversity, OOF
+  stacking, calibration, disagreement analysis) was already in the pipeline.
 - **Rejected**: external datasets/pretrained models (no alignment with the
   anonymized features), AutoTrain/AutoGluon runtimes (package format),
-  TabPFN in the package (latency/size/license), target encoding and
+  TabPFN *in* the package (latency/size/license), target encoding and
   pseudo-labeling (contract/leakage).
 
 ## References

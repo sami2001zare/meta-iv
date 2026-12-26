@@ -228,6 +228,15 @@ class Model:
             proba = np.asarray(payload.predict(_xgb.DMatrix(X)), dtype=np.float64)
             if proba.ndim == 1:
                 proba = proba.reshape(1, -1)
+        elif kind == "tabpfn_distilled":
+            # Deployable student distilled offline from a TabPFN teacher
+            # (the teacher/torch runtime are never shipped; see
+            # src/tabpfn_teacher.py).
+            raw = np.clip(np.asarray(payload["student"].predict(X), dtype=np.float64),
+                          0.0, None)
+            s = raw.sum(axis=1, keepdims=True)
+            proba = np.divide(raw, s, out=np.full_like(raw, 1.0 / raw.shape[1]),
+                              where=s > 0)
         elif kind == "centroid_knn":
             proba = self._centroid_knn_probs(payload, X)
         elif kind == "numpy_mlp":
