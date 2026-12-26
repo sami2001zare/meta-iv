@@ -112,6 +112,7 @@ class Model:
                              else np.ones(len(self.members)))
         self.offsets = np.asarray(bundle["offsets"], dtype=np.float64)
         self.fallback_label = int(bundle.get("fallback_label", 0))
+        self.combiner = bundle.get("combiner")  # None for legacy voting bundles
 
     def reset(self, seed):
         # Stateless inference: nothing to clear, randomness is not used.
@@ -223,19 +224,68 @@ class Model:
             return np.full((X.shape[0], 3), 1.0 / 3.0)
         return out / out.sum(axis=1, keepdims=True)
 
+    @staticmethod
+    def _reorder_cols(proba, class_idx):
+        out = np.zeros((proba.shape[0], 3), dtype=np.float64)
+        for k in range(3):
+            if int(class_idx[k]) >= 0:
+                out[:, k] = proba[:, int(class_idx[k])]
+        s = out.sum(axis=1, keepdims=True)
+        return np.divide(out, s, out=np.full_like(out, 1.0 / 3.0), where=s > 0)
+
+    def _apply_combiner(self, combiner, probs_by_name):
+        """Mirror of src/combiner.apply_combiner for grouped/stacking."""
+        plist = [probs_by_name[m] for m in combiner["members"]]
+        kind = combiner["kind"]
+        if kind == "grouped_voting":
+            fam_probs = [np.mean([plist[i] for i in idx], axis=0)
+                         for idx in combiner["families"]]
+            w = np.asarray(combiner["weights"], dtype=np.float64)
+            w = w / w.sum()
+            probs = np.zeros_like(fam_probs[0])
+            for wi, pi in zip(w, fam_probs):
+                probs += wi * pi
+            return probs, np.asarray(combiner["offsets"], dtype=np.float64)
+        if kind == "stacking_lr":
+            X = np.concatenate([np.log(np.clip(p, 1e-12, None)) for p in plist], axis=1)
+            Xs = (X - np.asarray(combiner["scaler_center"])) / np.asarray(combiner["scaler_scale"])
+            logits = Xs @ np.asarray(combiner["coef"]).T + np.asarray(combiner["intercept"])
+            logits = logits - logits.max(axis=1, keepdims=True)
+            e = np.exp(logits)
+            return self._reorder_cols(e / e.sum(axis=1, keepdims=True),
+                                      combiner["class_idx"]), None
+        if kind == "stacking_lgbm":
+            X = np.concatenate(plist, axis=1)
+            proba = np.asarray(combiner["booster"].predict(X), dtype=np.float64)
+            return self._reorder_cols(proba, combiner["class_idx"]), None
+        # ga_voting handled by the legacy weighted path in update()
+        raise ValueError(f"Unsupported combiner kind in package: {kind}")
+
     def update(self, window, now) -> int:
         try:
             X = self._row_features(window)
+            combiner = self.combiner or {}
+            kind_c = combiner.get("kind")
+            need_all = kind_c in ("stacking_lr", "stacking_lgbm", "grouped_voting")
+            probs_by_name = {}
             combined = np.zeros((1, 3), dtype=np.float64)
-            for (_, kind, payload, class_idx), w, temp in zip(
+            for (name, kind, payload, class_idx), w, temp in zip(
                     self.members, self.weights, self.temperatures):
-                if w <= 0:
+                if not need_all and w <= 0:
                     continue
                 probs = self._member_probs(kind, payload, class_idx, X)
                 if temp != 1.0:  # per-member temperature (fitted on OOF)
                     probs = np.clip(probs, 1e-12, None) ** (1.0 / float(temp))
                     probs = probs / probs.sum(axis=1, keepdims=True)
-                combined += float(w) * probs
+                probs_by_name[name] = probs
+                if not need_all:
+                    combined += float(w) * probs
+            if need_all:
+                probs_c, offs = self._apply_combiner(combiner, probs_by_name)
+                if offs is None:
+                    return int(LABELS[int(np.argmax(probs_c))])
+                adjusted = np.log(np.clip(probs_c, 1e-12, None)) + offs
+                return int(LABELS[int(np.argmax(adjusted))])
             adjusted = np.log(np.clip(combined, 1e-12, None)) + self.offsets
             return int(LABELS[int(np.argmax(adjusted))])
         except Exception:

@@ -176,8 +176,11 @@ def test_other_algorithms_parity():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     m = mod.Model.__new__(mod.Model)
-    for name in ("xgboost", "histgb", "lgbm_goss", "lgbm_dart",
-                 "adaboost", "gnb", "mlp"):
+    _members = ["xgboost", "histgb", "lgbm_goss", "lgbm_dart",
+                "adaboost", "gnb", "mlp"]
+    if importlib.util.find_spec("catboost") is not None:
+        _members.append("catboost")
+    for name in _members:
         est = make_member(name, seed=3, n_jobs=2, level="fast")
         est.fit(Z, y)
         ref = predict_proba_aligned(est, Z[:100])
@@ -273,6 +276,112 @@ def test_pair_screening_planted_interaction():
     b = RowFeatureBuilder(n_interaction_pairs=5, pair_screen_rows=100_000)
     b.fit(X, y)
     assert (2, 3) in b.params_["pairs"]
+
+
+def test_combiner_framework_and_package_parity():
+    """Combiners: meta-CV runs; package applies every kind identically."""
+    import warnings
+    warnings.filterwarnings("ignore")
+    from src.combiner import (
+        apply_combiner, evaluate_combiners, expanded_weights, fit_combiner,
+    )
+    from src.models import make_member, predict_proba_aligned
+    from src.train import build_bundle
+
+    df = make_synthetic(n=2000, p=12, seed=29)
+    cols = [c for c in df.columns if c != "label"]
+    Xraw = df[cols].to_numpy(dtype=np.float32)
+    y = df["label"].to_numpy()
+    b = RowFeatureBuilder(n_interaction_pairs=0, use_interactions=False)
+    b.fit(Xraw, y, feature_names=cols)
+    Z = b.transform(Xraw)
+    members = ["lgbm_a", "logreg", "random_forest"]
+    fitted = []
+    probs_list = []
+    for name in members:
+        est = make_member(name, seed=3, n_jobs=2, level="fast")
+        est.fit(Z, y)
+        fitted.append((name, est))
+        probs_list.append(predict_proba_aligned(est, Z))
+
+    evals = evaluate_combiners(probs_list, y, members, seed=3, n_jobs=2,
+                                ga_pop=8, ga_gens=6)
+    for cand in ("equal_voting", "ga_voting", "grouped_voting",
+                 "stacking_lr", "stacking_lgbm"):
+        assert cand in evals and 0.0 <= evals[cand]["cv_score"] <= 1.0
+
+    spec_mod = importlib.util.spec_from_file_location(
+        "pkg_model_comb", ROOT / "submission/model.py")
+    pkg_mod = importlib.util.module_from_spec(spec_mod)
+    spec_mod.loader.exec_module(pkg_mod)
+
+    import joblib as _joblib
+    import shutil as _shutil
+    for kind in ("ga_voting", "grouped_voting", "stacking_lr", "stacking_lgbm"):
+        spec = fit_combiner(kind, probs_list, y, members, seed=3, n_jobs=2,
+                            ga_pop=10, ga_gens=8, refine=False)
+        w_exp = expanded_weights(spec, members)
+        offs = (np.asarray(spec["offsets"]) if kind in ("ga_voting", "grouped_voting")
+                else np.zeros(3))
+        # Reference labels from the training-side combiner.
+        ref_probs, ref_offs = apply_combiner(spec, [p[:50] for p in probs_list])
+        from src.scoring_fast import predict_codes_from_probs as _pcp
+        ref_labels = np.array([-1, 0, 1])[_pcp(
+            ref_probs, ref_offs if ref_offs is not None else offs)]
+        # Package bundle with this combiner spec.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            pkg_dir = tmp / "pkg"
+            (pkg_dir / "artifacts").mkdir(parents=True)
+            for fname in ("model.py", "manifest.json", "requirements.txt"):
+                _shutil.copyfile(ROOT / "submission" / fname, pkg_dir / fname)
+            bundle = build_bundle(cols, b, np.arange(Z.shape[1]), fitted,
+                                  w_exp, offs, 0, combiner=spec)
+            _joblib.dump(bundle, pkg_dir / "artifacts" / "bundle.joblib", compress=3)
+            model = pkg_mod.Model(str(pkg_dir / "artifacts"))
+            model.reset(0)
+            df_feats = df[cols]
+            preds = []
+            for i in range(50):
+                window = df_feats.iloc[i:i + 1].copy(deep=True).reset_index(drop=True)
+                preds.append(model.update(window, i))
+            assert np.array_equal(np.array(preds), ref_labels), kind
+
+
+def test_naming_zip_registry_and_preset():
+    import zipfile
+    from datetime import datetime
+    from src.config import TrainConfig
+    from src.naming import (
+        append_run_registry, submission_run_name, write_submission_zip,
+    )
+    name = submission_run_name(seed=42, final_fit="full", n_members=10,
+                               combiner_kind="stacking_lr", fingerprint="a1b2c3d4",
+                               when=datetime(2026, 12, 25, 14, 30, 22))
+    assert name == "metaiv_b2_20261225-143022_seed42_full_10members_stacking_lr_a1b2c3", name
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        pkg = tmp / "submission"
+        (pkg / "artifacts").mkdir(parents=True)
+        (pkg / "manifest.json").write_text("{}")
+        (pkg / "model.py").write_text("# model")
+        (pkg / "requirements.txt").write_text("numpy\n")
+        (pkg / "artifacts" / "bundle.joblib").write_bytes(b"bundle")
+        zip_path = write_submission_zip(pkg, tmp / "submissions" / f"{name}.zip")
+        with zipfile.ZipFile(zip_path) as z:
+            assert sorted(z.namelist()) == [
+                "artifacts/bundle.joblib", "manifest.json",
+                "model.py", "requirements.txt"]
+        append_run_registry(tmp / "submissions", {
+            "run_name": name, "timestamp": "2026-12-25 14:30:22",
+            "zip_name": zip_path.name, "combiner": "stacking_lr",
+            "n_members": 10, "holdout_score": 0.71, "bundle_size_mb": 50.0,
+            "mean_latency_ms_per_row": 5.0})
+        assert name in (tmp / "submissions" / "INDEX.md").read_text()
+
+    cfg = TrainConfig().apply_preset("workstation")
+    assert cfg.n_jobs == -1 and cfg.rf_max_rows >= 300_000 and cfg.oof_splits == 5
 
 
 def test_stepwise_pipeline_checkpoint_reuse():
@@ -385,6 +494,8 @@ ALL = [
     test_dl_gradient_check_and_parity,
     test_temperature_scaling_improves_nll,
     test_pair_screening_planted_interaction,
+    test_combiner_framework_and_package_parity,
+    test_naming_zip_registry_and_preset,
     test_stepwise_pipeline_checkpoint_reuse,
     test_end_to_end_quick_package,
 ]

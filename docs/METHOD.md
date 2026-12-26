@@ -161,6 +161,33 @@ LDA vs DL) combine fairly. Temperatures are stored in the bundle and
 applied in `update()`. Near-zero-weight members are pruned from the
 package (renormalized) so they cost neither latency nor size.
 
+### 5b. Ensemble taxonomy
+
+"Our member set already mixes three of the four classical ensemble
+families; the combiner question is how to merge their outputs:
+
+| Family | Examples here | Parallel/sequential |
+|---|---|---|
+| Homogeneous parallel (bagging) | RandomForest, ExtraTrees, bagged LightGBM | parallel, same learner on bootstrap samples |
+| Sequential (boosting) | LightGBM/XGBoost/HistGB/AdaBoost/CatBoost members | sequential error correction |
+| Heterogeneous parallel (soft voting) | averaging GBDT + forest + linear + DL probs | parallel, different learners |
+| Grouped/hierarchical voting | average within family, then weight families | two-level parallel |
+| Stacking | meta-learner (LR or small GBDT) on OOF probs | parallel bases + learned merger |
+
+Which is best *for this problem* is decided empirically per run:
+`evaluate_combiners` refits every candidate (flat GA voting, grouped
+voting, stacking-LR, stacking-GBDT) on 4/5 of the OOF rows and scores
+it on the held-out fifth (5-fold meta-CV), and `--combiner auto`
+(default) picks the winner; the winner is then refit on all OOF rows.
+Stacking usually has the edge when members are diverse and OOF data
+is plentiful (ours is ~250k rows for a 30-feature meta-problem), but
+it can also learn combination rules that shift with the test period;
+grouped voting is the robust middle ground (a correlated GBDT bloc
+cannot outvote the DL/linear families by sheer headcount). Having
+"multiple ensembles" helps exactly when member errors are
+decorrelated — the disagreement report (§6: pairwise disagreement,
+error correlation, oracle headroom) measures that before we combine.
+
 ## 6. Model disagreement (`src/disagreement.py`)
 
 Computed on the 3-fold OOF probabilities of the training 80% and saved

@@ -7,3 +7,6 @@ reports/*.json
 reports/*.md
 !reports/.gitkeep
 work/
+submissions/*.zip
+submissions/runs.jsonl
+submissions/INDEX.md

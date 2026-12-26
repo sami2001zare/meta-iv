@@ -49,11 +49,19 @@ if str(ROOT) not in sys.path:
 
 from ea_sdk.metrics import evaluate as sdk_evaluate  # noqa: E402
 from src.calibration import fit_temperatures, temper_member_probs, temper_probs  # noqa: E402
+from src.combiner import (  # noqa: E402
+    apply_combiner, equal_voting_spec, evaluate_combiners, expanded_weights,
+    fit_combiner,
+)
 from src.config import TrainConfig  # noqa: E402
 from src.disagreement import disagreement_report, format_markdown  # noqa: E402
 from src.features import RowFeatureBuilder  # noqa: E402
 from src.ga import optimize_ensemble_weights, optimize_feature_mask  # noqa: E402
 from src.models import LABELS, make_member, predict_proba_aligned  # noqa: E402
+from src.naming import (  # noqa: E402
+    append_run_registry, ensure_catboost_requirement, fingerprint_of,
+    submission_run_name, write_submission_zip,
+)
 from src.outliers import extreme_row_mask, fit_robust_z, isolation_row_mask  # noqa: E402
 from src.scoring_fast import (  # noqa: E402
     combine_probs, fast_score, predict_codes_from_probs, to_codes,
@@ -77,7 +85,9 @@ class StageError(RuntimeError):
 def build_cfg(args) -> TrainConfig:
     cfg = TrainConfig(seed=getattr(args, "seed", 42),
                       n_jobs=getattr(args, "n_jobs", 2),
-                      final_fit=getattr(args, "final_fit", "full"))
+                      final_fit=getattr(args, "final_fit", "full"),
+                      combiner=getattr(args, "combiner", "auto"))
+    cfg.apply_preset(getattr(args, "preset", "server"))
     cfg.skip_ga_features = getattr(args, "no_ga_features", False)
     cfg.skip_ga_weights = getattr(args, "no_ga_weights", False)
     cfg.drop_extreme_rows = getattr(args, "drop_extreme_rows", False)
@@ -105,6 +115,14 @@ def add_common_arguments(parser):
     parser.add_argument("--no-ga-weights", action="store_true")
     parser.add_argument("--drop-extreme-rows", action="store_true")
     parser.add_argument("--isolation-filter", action="store_true")
+    parser.add_argument("--combiner", choices=["auto", "ga_voting", "grouped_voting",
+                                               "stacking_lr", "stacking_lgbm"],
+                        default="auto", help="ensemble combiner (auto = meta-CV picks)")
+    parser.add_argument("--preset", choices=["server", "workstation"], default="server",
+                        help="workstation = all cores + larger caps (i9/32GB)")
+    parser.add_argument("--zip-dir", type=Path, default=ROOT / "submissions",
+                        help="directory for versioned submission ZIPs")
+    parser.add_argument("--no-zip", action="store_true", help="skip versioned ZIP + registry")
     parser.add_argument("--force", action="store_true",
                         help="recompute this stage even if a checkpoint exists")
     return parser
@@ -259,7 +277,7 @@ def stage_features(args) -> dict:
     _save_json(meta_path, meta)
     # Downstream checkpoints were computed against the old meta: clear them.
     for stale in ("feature_selection.json", "oof_probs.npz",
-                  "oof_meta.json", "ensemble_weights.json", "holdout_eval.json"):
+                  "oof_meta.json", "ensemble_weights.json", "combiner.joblib", "holdout_eval.json"):
         p = work / stale
         if p.exists():
             p.unlink()
@@ -354,7 +372,7 @@ def stage_select(args) -> dict:
     _save_json(sel_path, sel)
     # OOF/weights/holdout depend on the selection: invalidate them.
     for stale in ("oof_probs.npz", "oof_meta.json",
-                  "ensemble_weights.json", "holdout_eval.json"):
+                  "ensemble_weights.json", "combiner.joblib", "holdout_eval.json"):
         p = work / stale
         if p.exists():
             p.unlink()
@@ -442,12 +460,13 @@ def stage_weights(args) -> dict:
     members = om["members"]
     w_fp = _hash_obj({"oof": om["fingerprint"], "skip": cfg.skip_ga_weights,
                       "pop": cfg.ga_weight_pop, "gens": cfg.ga_weight_gens,
+                      "combiner": cfg.combiner,
                       "quick": cfg.quick, "seed": cfg.seed})
     w_path = work / "ensemble_weights.json"
-    if not args.force and w_path.exists():
+    if not args.force and w_path.exists() and (work / "combiner.joblib").exists():
         w = _load_json(w_path)
         if w.get("fingerprint") == w_fp:
-            log("Step 5 checkpoint valid -- ensemble weights already stored.")
+            log("Step 5 checkpoint valid -- combiner already stored.")
             return w
 
     y = np.load(work / "y_train.npy")
@@ -458,36 +477,52 @@ def stage_weights(args) -> dict:
     probs = temper_member_probs(probs, temperatures_map)
     log(f"Temperatures: { {k: round(float(v),2) for k,v in temperatures_map.items()} }")
     temps_payload = {k: float(v) for k, v in temperatures_map.items()}
+    plist = [probs[k] for k in members]
     if cfg.skip_ga_weights:
-        weights = np.full(len(members), 1.0 / len(members))
+        combiner_spec = equal_voting_spec(members)
+        weights = expanded_weights(combiner_spec, members)
         offsets = np.zeros(3)
-        payload = {"fingerprint": w_fp, "members": members,
-                   "method": "equal weights (--no-ga-weights)",
-                   "weights": {k: float(x) for k, x in zip(members, weights)},
-                   "temperatures": temps_payload,
-                   "offsets": [0.0, 0.0, 0.0]}
+        evals = {}
+        method = "equal weights (--no-ga-weights)"
     else:
-        log("GA weights/offsets on stored OOF probabilities ...")
-        opt = optimize_ensemble_weights(
-            to_codes(y), [probs[k] for k in members], seed=cfg.seed,
-            pop_size=cfg.ga_weight_pop, generations=cfg.ga_weight_gens,
-            refine=True)
-        weights, offsets = opt["weights"], opt["offsets"]
-        payload = {"fingerprint": w_fp, "members": members,
-                   "method": "GA + pattern search on OOF",
-                   "oof_score": opt["oof_score"], "history": opt["history"],
-                   "weights": {k: float(x) for k, x in zip(members, weights)},
-                   "temperatures": temps_payload,
-                   "offsets": [float(x) for x in offsets]}
-        log(f"OOF ensemble score={opt['oof_score']:.4f} "
-            f"weights={ {k: round(float(x),3) for k,x in payload['weights'].items()} } "
-            f"offsets={np.round(offsets,3).tolist()}")
+        log(f"Evaluating combiners by meta-CV on OOF (mode={cfg.combiner}) ...")
+        evals = evaluate_combiners(
+            plist, y, members, seed=cfg.seed, n_jobs=cfg.n_jobs,
+            ga_pop=min(cfg.ga_weight_pop, 12), ga_gens=min(cfg.ga_weight_gens, 15))
+        if cfg.combiner == "auto":
+            chosen = max(evals, key=lambda k: evals[k]["cv_score"])
+            if chosen == "equal_voting":
+                chosen = "ga_voting"
+        else:
+            chosen = cfg.combiner
+        log("Combiner meta-CV: " + ", ".join(
+            f"{k}={v['cv_score']:.4f}" for k, v in evals.items()) + f" -> {chosen}")
+        combiner_spec = fit_combiner(
+            chosen, plist, y, members, seed=cfg.seed, n_jobs=cfg.n_jobs,
+            ga_pop=cfg.ga_weight_pop, ga_gens=cfg.ga_weight_gens, refine=True)
+        weights = expanded_weights(combiner_spec, members)
+        offsets = (np.asarray(combiner_spec["offsets"], dtype=np.float64)
+                   if combiner_spec["kind"] in ("ga_voting", "grouped_voting")
+                   else np.zeros(3))
+        method = f"combiner={combiner_spec['kind']} (mode={cfg.combiner})"
+    joblib.dump({"spec": combiner_spec, "fingerprint": w_fp},
+                work / "combiner.joblib", compress=3)
+    payload = {"fingerprint": w_fp, "members": members, "method": method,
+               "combiner_kind": combiner_spec["kind"],
+               "combiner_evaluation": evals,
+               "weights": {k: float(x) for k, x in zip(members, weights)},
+               "temperatures": temps_payload,
+               "offsets": [float(x) for x in offsets]}
+    log(f"Combiner={combiner_spec['kind']} weights="
+        f"{ {k: round(float(x),3) for k,x in payload['weights'].items()} }")
     _save_json(w_path, payload)
     for stale in ("holdout_eval.json",):
         p = work / stale
         if p.exists():
             p.unlink()
-    dis = disagreement_report(probs, y, weights=weights, offsets=offsets)
+    _dw = weights if combiner_spec["kind"] in ("ga_voting", "grouped_voting") else None
+    dis = disagreement_report(probs, y, weights=_dw,
+                              offsets=offsets if _dw is not None else None)
     (reports / "disagreement.json").write_text(json.dumps(dis, indent=2))
     (reports / "disagreement.md").write_text(format_markdown(dis))
     log("Step 5 done. Next: step 6 final fit + package.")
@@ -520,6 +555,13 @@ def stage_final(args) -> dict:
     temps_map = wpayload.get("temperatures") or {}
     temperatures = np.array([float(temps_map.get(k, 1.0)) for k in members])
     offsets = np.array(wpayload["offsets"], dtype=np.float64)
+    _comb_path = work / "combiner.joblib"
+    if _comb_path.exists():
+        combiner_spec = joblib.load(_comb_path)["spec"]
+    else:  # legacy checkpoint without combiner spec: flat voting
+        combiner_spec = {"kind": "ga_voting", "members": members,
+                         "weights": [float(weights[i]) for i in range(len(members))],
+                         "offsets": [float(x) for x in offsets]}
     selected_idx = np.asarray(sel["selected_idx"], dtype=np.int64)
     final_fp = _hash_obj({
         "meta": meta["fingerprint"], "selection": sel.get("ga_fingerprint"),
@@ -571,8 +613,9 @@ def stage_final(args) -> dict:
             ho_probs[name] = predict_proba_aligned(est, X_ho)
             log(f"  fit {name} on train80: {time.time()-t0:.1f}s")
         ho_probs = temper_member_probs(ho_probs, temps_map)
-        ens = combine_probs([ho_probs[k] for k in members], weights)
-        pred = np.array(LABELS)[predict_codes_from_probs(ens, offsets)]
+        ens, _offs = apply_combiner(combiner_spec, [ho_probs[k] for k in members])
+        pred = np.array(LABELS)[predict_codes_from_probs(
+            ens, _offs if _offs is not None else offsets)]
         ev = sdk_evaluate(y_ho, pred)
         holdout_eval = {
             "fingerprint": final_fp,
@@ -626,8 +669,11 @@ def stage_final(args) -> dict:
         fitted_final = fitted80
         bundle_builder = builder
 
-    # Prune near-zero-weight members from the package, renormalize.
+    # Prune near-zero-weight members (flat GA voting only; stacking /
+    # grouped specs index every member).
     keep_mask = weights >= 0.005
+    if combiner_spec["kind"] != "ga_voting":
+        keep_mask[:] = True
     if keep_mask.sum() == 0:
         keep_mask[int(np.argmax(weights))] = True
     pruned = [members[i] for i in range(len(members)) if not keep_mask[i]]
@@ -645,7 +691,9 @@ def stage_final(args) -> dict:
             shutil.copyfile(src_f, dst_f)
     bundle = build_bundle(columns, bundle_builder, selected_idx, fitted_final,
                           weights, offsets, fallback_label,
-                          temperatures=temperatures)
+                          temperatures=temperatures, combiner=combiner_spec)
+    if ensure_catboost_requirement(out, [n for n, _ in fitted_final]):
+        log("Added catboost pin to package requirements.txt")
     bundle_path = artifacts / "bundle.joblib"
     joblib.dump(bundle, bundle_path, compress=3)
     size_mb = bundle_path.stat().st_size / 1e6
@@ -663,10 +711,15 @@ def stage_final(args) -> dict:
     val_start = int(meta["val_start"])
     check_n = min(200, len(df) - val_start)
     ref_X = bundle_builder.transform(X_raw[val_start:val_start + check_n])[:, selected_idx]
-    ref_probs = combine_probs(
-        [temper_probs(predict_proba_aligned(est, ref_X), t)
-         for (_, est), t in zip(fitted_final, temperatures)], weights)
-    ref_pred = np.array(LABELS)[predict_codes_from_probs(ref_probs, offsets)]
+    _ref_mp = [temper_probs(predict_proba_aligned(est, ref_X), t)
+               for (_, est), t in zip(fitted_final, temperatures)]
+    if combiner_spec["kind"] == "ga_voting":
+        ref_probs = combine_probs(_ref_mp, weights)
+        ref_pred = np.array(LABELS)[predict_codes_from_probs(ref_probs, offsets)]
+    else:
+        ref_probs, _ro = apply_combiner(combiner_spec, _ref_mp)
+        ref_pred = np.array(LABELS)[predict_codes_from_probs(
+            ref_probs, _ro if _ro is not None else offsets)]
     t0 = time.time()
     pkg_pred = []
     for i in range(check_n):
@@ -682,11 +735,36 @@ def stage_final(args) -> dict:
         "pruned_members": pruned,
     }
     _save_json(work / "package_info.json", package_info)
+    if not getattr(args, "no_zip", False):
+        run_name = submission_run_name(
+            seed=cfg.seed, final_fit=cfg.final_fit,
+            n_members=len(fitted_final), combiner_kind=combiner_spec["kind"],
+            fingerprint=final_fp)
+        zip_dir = Path(getattr(args, "zip_dir", ROOT / "submissions"))
+        zip_path = write_submission_zip(out, zip_dir / f"{run_name}.zip")
+        append_run_registry(zip_dir, {
+            "run_name": run_name,
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "zip_name": zip_path.name,
+            "combiner": combiner_spec["kind"],
+            "preset": cfg.preset,
+            "n_members": len(fitted_final),
+            "members": [n for n, _ in fitted_final],
+            "holdout_score": (holdout_eval or {}).get("ensemble", {}).get("score"),
+            "bundle_size_mb": round(size_mb, 1),
+            "mean_latency_ms_per_row": round(latency_ms, 2),
+            "seed": cfg.seed, "final_fit": cfg.final_fit,
+        })
+        package_info["submission_zip"] = str(zip_path)
+        package_info["run_name"] = run_name
+        log(f"Versioned submission ZIP: {zip_path} (registered in {zip_dir}/INDEX.md)")
     final_summary = {
         "meta_fingerprint": meta["fingerprint"],
         "n_candidates": meta["n_candidates"], "n_selected": int(len(selected_idx)),
         "selected_names": sel["selected_names"],
         "members": members, "weights": wpayload["weights"],
+        "combiner_kind": combiner_spec["kind"],
+        "combiner_evaluation": wpayload.get("combiner_evaluation"),
         "temperatures": wpayload.get("temperatures"),
         "offsets": wpayload["offsets"],
         "holdout": holdout_eval, "package": package_info,
@@ -695,8 +773,8 @@ def stage_final(args) -> dict:
     _save_json(reports / "final_summary.json", final_summary)
     log(f"Step 6 done. Parity={parity:.3f}, latency={latency_ms:.1f} ms/row "
         f"(~{latency_ms * 52908 / 1000:.0f}s / 52,908 rows).")
-    log("To submit: cd submission && zip -r ../my_submission.zip "
-        "manifest.json model.py artifacts requirements.txt")
+    log("To submit: upload the versioned ZIP from submissions/ "
+        "(also registered in submissions/INDEX.md).")
     return final_summary
 
 

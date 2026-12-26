@@ -47,12 +47,17 @@ if str(ROOT) not in sys.path:
 
 from ea_sdk.metrics import evaluate as sdk_evaluate  # noqa: E402
 from src.calibration import fit_temperatures, temper_member_probs, temper_probs  # noqa: E402
+from src.combiner import apply_combiner, evaluate_combiners, expanded_weights, fit_combiner  # noqa: E402
 from src.config import TrainConfig  # noqa: E402
 from src.disagreement import disagreement_report, format_markdown  # noqa: E402
 from src.eda import write_eda  # noqa: E402
 from src.features import RowFeatureBuilder  # noqa: E402
 from src.ga import optimize_ensemble_weights, optimize_feature_mask  # noqa: E402
 from src.models import LABELS, make_member, predict_proba_aligned  # noqa: E402
+from src.naming import (  # noqa: E402
+    append_run_registry, ensure_catboost_requirement, fingerprint_of,
+    submission_run_name, write_submission_zip,
+)
 from src.outliers import extreme_row_mask, fit_robust_z, isolation_row_mask  # noqa: E402
 from src.scoring_fast import (  # noqa: E402
     combine_probs, fast_score, predict_codes_from_probs, to_codes,
@@ -203,7 +208,7 @@ def convert_member(name, est):
 
 
 def build_bundle(columns, builder, selected_idx, fitted_members, weights,
-                 offsets, fallback_label, temperatures=None):
+                 offsets, fallback_label, temperatures=None, combiner=None):
     members = [convert_member(name, est) for name, est in fitted_members]
     return {
         "columns": list(columns),
@@ -216,6 +221,7 @@ def build_bundle(columns, builder, selected_idx, fitted_members, weights,
                          else np.ones(len(fitted_members))),
         "offsets": np.asarray(offsets, dtype=np.float64),
         "fallback_label": int(fallback_label),
+        "combiner": combiner,
         "labels": list(LABELS),
     }
 
@@ -235,10 +241,20 @@ def main():
     ap.add_argument("--drop-extreme-rows", action="store_true")
     ap.add_argument("--isolation-filter", action="store_true")
     ap.add_argument("--members", type=str, default="",
-                    help="comma list subset of ensemble members (see src/models.py: default 9 + opt-in lgbm_goss,lgbm_dart,adaboost,mlp,gnb)")
+                    help="comma list subset of ensemble members (see src/models.py)")
+    ap.add_argument("--combiner", choices=["auto", "ga_voting", "grouped_voting",
+                                           "stacking_lr", "stacking_lgbm"],
+                    default="auto", help="ensemble combiner (auto = meta-CV picks)")
+    ap.add_argument("--preset", choices=["server", "workstation"], default="server",
+                    help="workstation = all cores + larger caps (i9/32GB); server = 2-core budget")
+    ap.add_argument("--zip-dir", type=Path, default=ROOT / "submissions",
+                    help="directory for versioned submission ZIPs")
+    ap.add_argument("--no-zip", action="store_true", help="skip versioned ZIP + registry")
     args = ap.parse_args()
 
-    cfg = TrainConfig(seed=args.seed, n_jobs=args.n_jobs, final_fit=args.final_fit)
+    cfg = TrainConfig(seed=args.seed, n_jobs=args.n_jobs, final_fit=args.final_fit,
+                      combiner=args.combiner)
+    cfg.apply_preset(args.preset)
     cfg.skip_ga_features = args.no_ga_features
     cfg.skip_ga_weights = args.no_ga_weights
     cfg.drop_extreme_rows = args.drop_extreme_rows
@@ -390,26 +406,49 @@ def main():
     summary["temperatures"] = {k: float(v) for k, v in temperatures_map.items()}
     log(f"Temperatures: { {k: round(float(v),2) for k,v in temperatures_map.items()} }")
 
+    # Combiner selection: evaluate voting/grouped/stacking candidates by
+    # meta-CV over OOF rows (or use the requested kind), then fit on all OOF.
+    plist_oof = [oof_probs[k] for k in cfg.members]
     if cfg.skip_ga_weights:
-        weights = np.full(len(cfg.members), 1.0 / len(cfg.members))
+        from src.combiner import equal_voting_spec
+        combiner_spec = equal_voting_spec(cfg.members)
+        weights = expanded_weights(combiner_spec, cfg.members)
         offsets = np.zeros(3)
+        summary["combiner"] = {"kind": "equal_voting", "skipped": True}
     else:
-        log("GA optimization of ensemble weights + class offsets on OOF ...")
-        opt = optimize_ensemble_weights(
-            to_codes(y_tr_fit), [oof_probs[k] for k in cfg.members],
-            seed=cfg.seed, pop_size=cfg.ga_weight_pop,
-            generations=cfg.ga_weight_gens, refine=True)
-        weights, offsets = opt["weights"], opt["offsets"]
-        summary["ga_weights"] = {
-            "oof_score": opt["oof_score"], "history": opt["history"],
-            "weights": {k: float(w) for k, w in zip(cfg.members, weights)},
+        log(f"Evaluating combiners by meta-CV on OOF (mode={cfg.combiner}) ...")
+        evals = evaluate_combiners(
+            plist_oof, y_tr_fit, list(cfg.members), seed=cfg.seed,
+            n_jobs=cfg.n_jobs,
+            ga_pop=min(cfg.ga_weight_pop, 12), ga_gens=min(cfg.ga_weight_gens, 15))
+        if cfg.combiner == "auto":
+            chosen = max(evals, key=lambda k: evals[k]["cv_score"])
+            if chosen == "equal_voting":
+                chosen = "ga_voting"  # fit the GA version instead of plain mean
+        else:
+            chosen = cfg.combiner
+        log("Combiner meta-CV: " + ", ".join(
+            f"{k}={v['cv_score']:.4f}" for k, v in evals.items()) + f" -> {chosen}")
+        combiner_spec = fit_combiner(
+            chosen, plist_oof, y_tr_fit, list(cfg.members), seed=cfg.seed,
+            n_jobs=cfg.n_jobs, ga_pop=cfg.ga_weight_pop,
+            ga_gens=cfg.ga_weight_gens, refine=True)
+        weights = expanded_weights(combiner_spec, cfg.members)
+        offsets = (np.asarray(combiner_spec["offsets"], dtype=np.float64)
+                   if combiner_spec["kind"] in ("ga_voting", "grouped_voting")
+                   else np.zeros(3))
+        summary["combiner"] = {
+            "kind": combiner_spec["kind"], "evaluation": evals,
+            "expanded_weights": {k: float(w) for k, w in zip(cfg.members, weights)},
             "offsets": [float(x) for x in offsets],
         }
-        log(f"OOF ensemble score={opt['oof_score']:.4f} weights="
-            f"{ {k: round(float(w),3) for k,w in zip(cfg.members, weights)} } "
-            f"offsets={np.round(offsets,3).tolist()}")
+        if combiner_spec["kind"] == "ga_voting":
+            summary["ga_weights"] = summary["combiner"]
 
-    dis = disagreement_report(oof_probs, y_tr_fit, weights=weights, offsets=offsets)
+    # Disagreement report: flat weights only when they represent the combiner.
+    _dis_weights = weights if combiner_spec["kind"] in ("ga_voting", "grouped_voting") else None
+    dis = disagreement_report(oof_probs, y_tr_fit, weights=_dis_weights,
+                              offsets=offsets if _dis_weights is not None else None)
     (args.reports / "disagreement.json").write_text(json.dumps(dis, indent=2))
     (args.reports / "disagreement.md").write_text(format_markdown(dis))
     summary["disagreement"] = dis
@@ -433,8 +472,10 @@ def main():
         ho_probs[name] = predict_proba_aligned(est, X_ho)
         log(f"  fit {name} on train80: {time.time()-t0:.1f}s")
     ho_probs = temper_member_probs(ho_probs, temperatures_map)
-    ens_ho_probs = combine_probs([ho_probs[k] for k in cfg.members], weights)
-    ens_ho_pred = np.array(LABELS)[predict_codes_from_probs(ens_ho_probs, offsets)]
+    ens_ho_probs, _offs = apply_combiner(
+        combiner_spec, [ho_probs[k] for k in cfg.members])
+    ens_ho_pred = np.array(LABELS)[predict_codes_from_probs(
+        ens_ho_probs, _offs if _offs is not None else offsets)]
     holdout_eval = sdk_evaluate(y_ho, ens_ho_pred)
     per_member_ho = {
         k: sdk_evaluate(y_ho, np.array(LABELS)[np.argmax(v, axis=1)])["score"]
@@ -495,10 +536,13 @@ def main():
         dst_f = out / fname
         if src_f.resolve() != dst_f.resolve():
             shutil.copyfile(src_f, dst_f)
-    # Prune (near-)zero-weight members from the package: no latency/size
-    # cost for members the GA effectively switched off.  Renormalize.
+    # Prune (near-)zero-weight members -- only for flat GA voting, whose
+    # weights renormalize cleanly.  Stacking/grouped specs index every
+    # member, so pruning is skipped for them.
     weights_arr = np.asarray(weights, dtype=np.float64)
     keep_mask = weights_arr >= 0.005
+    if combiner_spec["kind"] != "ga_voting":
+        keep_mask[:] = True
     if keep_mask.sum() == 0:
         keep_mask[np.argmax(weights_arr)] = True
     if not keep_mask.all():
@@ -511,7 +555,9 @@ def main():
         temperatures = temperatures[keep_mask]
     bundle = build_bundle(columns, bundle_builder, selected_idx, fitted_final,
                           weights, offsets, fallback_label,
-                          temperatures=temperatures)
+                          temperatures=temperatures, combiner=combiner_spec)
+    if ensure_catboost_requirement(out, [n for n, _ in fitted_final]):
+        log("Added catboost pin to package requirements.txt")
     bundle_path = artifacts / "bundle.joblib"
     joblib.dump(bundle, bundle_path, compress=3)
     size_mb = bundle_path.stat().st_size / 1e6
@@ -527,10 +573,16 @@ def main():
     check_n = min(200, len(ho_idx))
     # In-memory reference for the same rows with the FINAL fitted members.
     ref_X = bundle_builder.transform(X_all_raw[ho_idx[:check_n]])[:, selected_idx]
-    ref_probs = combine_probs(
-        [temper_probs(predict_proba_aligned(est, ref_X), t)
-         for (_, est), t in zip(fitted_final, temperatures)], weights)
-    ref_pred = np.array(LABELS)[predict_codes_from_probs(ref_probs, offsets)]
+    _ref_member_probs = [temper_probs(predict_proba_aligned(est, ref_X), t)
+                         for (_, est), t in zip(fitted_final, temperatures)]
+    if combiner_spec["kind"] == "ga_voting":
+        ref_probs = combine_probs(_ref_member_probs, weights)
+        ref_pred = np.array(LABELS)[predict_codes_from_probs(ref_probs, offsets)]
+    else:
+        ref_probs, _ro = apply_combiner(
+            combiner_spec, [p for p in _ref_member_probs])
+        ref_pred = np.array(LABELS)[predict_codes_from_probs(
+            ref_probs, _ro if _ro is not None else offsets)]
     t0 = time.time()
     pkg_pred = []
     for i in range(check_n):
@@ -548,6 +600,36 @@ def main():
     log(f"Package parity={parity:.3f} on {check_n} rows, "
         f"latency={latency_ms:.1f} ms/row "
         f"(~{latency_ms * 52908 / 1000:.0f}s for 52,908 hidden rows)")
+
+    # Versioned submission ZIP + run registry (unique name per run).
+    if not args.no_zip:
+        run_fp = fingerprint_of({
+            "config": {k: str(v) for k, v in vars(cfg).items()},
+            "holdout_score": holdout_eval["score"],
+            "members": [n for n, _ in fitted_final],
+        })
+        run_name = submission_run_name(
+            seed=cfg.seed, final_fit=cfg.final_fit,
+            n_members=len(fitted_final), combiner_kind=combiner_spec["kind"],
+            fingerprint=run_fp)
+        zip_dir = Path(args.zip_dir)
+        zip_path = write_submission_zip(out, zip_dir / f"{run_name}.zip")
+        append_run_registry(zip_dir, {
+            "run_name": run_name,
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "zip_name": zip_path.name,
+            "combiner": combiner_spec["kind"],
+            "preset": cfg.preset,
+            "n_members": len(fitted_final),
+            "members": [n for n, _ in fitted_final],
+            "holdout_score": holdout_eval["score"],
+            "bundle_size_mb": round(size_mb, 1),
+            "mean_latency_ms_per_row": round(latency_ms, 2),
+            "seed": cfg.seed, "final_fit": cfg.final_fit,
+        })
+        summary["submission_zip"] = str(zip_path)
+        summary["run_name"] = run_name
+        log(f"Versioned submission ZIP: {zip_path} (registered in {zip_dir}/INDEX.md)")
 
     summary["total_seconds"] = time.time() - t_start
     (args.reports / "train_summary.json").write_text(json.dumps(summary, indent=2, default=str))

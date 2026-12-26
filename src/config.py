@@ -49,8 +49,29 @@ class TrainConfig:
     ga_weight_pop: int = 18
     ga_weight_gens: int = 30
 
+    # Combiner: how member probabilities are combined (src/combiner.py).
+    # "auto" evaluates ga_voting / grouped_voting / stacking_lr /
+    # stacking_lgbm by meta-CV on OOF rows and picks the winner.
+    combiner: str = "auto"
+    preset: str = "server"  # "server" (2-core budget) | "workstation" (i9/32GB)
+
     final_fit: str = "full"        # "full" (100% data) | "train80"
     quick: bool = False
+
+    def apply_preset(self, preset=None):
+        preset = preset or self.preset
+        self.preset = preset
+        if preset == "workstation":
+            # Exploits a big multicore workstation (e.g. i9, 32 GB):
+            # all cores everywhere, no row subsampling caps, larger
+            # GA evaluation sets, 5-fold OOF.  Artifacts are identical
+            # in format -- only training cost/quality knobs change.
+            self.n_jobs = -1
+            self.rf_max_rows = 300_000
+            self.ga_eval_train_rows = 100_000
+            self.ga_eval_val_rows = 30_000
+            self.oof_splits = 5
+        return self
 
     def apply_quick(self):
         self.quick = True

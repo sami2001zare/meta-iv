@@ -69,7 +69,7 @@ LABELS = [-1, 0, 1]
 # Default ensemble (see module docstring for opt-in members).
 MEMBER_NAMES = ["lgbm_a", "lgbm_b", "lgbm_bagged", "xgboost", "histgb", "dlp",
                 "random_forest", "extratrees", "logreg", "lda"]
-OPTIONAL_MEMBERS = ["lgbm_goss", "lgbm_dart", "adaboost", "mlp", "gnb"]
+OPTIONAL_MEMBERS = ["lgbm_goss", "lgbm_dart", "adaboost", "mlp", "gnb", "catboost"]
 ALL_MEMBERS = MEMBER_NAMES + OPTIONAL_MEMBERS
 # Members trained on a stratified row subsample (fit_member handles cap).
 SUBSAMPLE_MEMBERS = ("random_forest", "extratrees", "adaboost", "mlp")
@@ -327,6 +327,26 @@ def make_dlp(seed=42, n_jobs=2, level="full"):
         batch_size=512, max_train_rows=None, seed=seed + 444)
 
 
+def make_catboost(seed=42, n_jobs=2, level="full"):
+    """CatBoost (oblivious trees) -- opt-in heavyweight GBDT.
+
+    Lazy import: CatBoost is only needed when this member is selected,
+    and the package requirements pin is added dynamically at packaging
+    time (src/naming.ensure_catboost_requirement).
+    """
+    from catboost import CatBoostClassifier
+    if level == "fast":
+        iterations, lr = 250, 0.06
+    else:
+        iterations, lr = 800, 0.05
+    return CatBoostClassifier(
+        iterations=iterations, depth=6, learning_rate=lr,
+        loss_function="MultiClass", auto_class_weights="Balanced",
+        random_seed=seed + 1212,
+        thread_count=n_jobs if n_jobs and n_jobs > 0 else -1,
+        verbose=False, allow_writing_files=False)
+
+
 def make_gnb(seed=42, n_jobs=2, level="full"):
     """Gaussian naive Bayes (opt-in): generative, near-zero cost."""
     return GaussianNB(var_smoothing=1e-8)
@@ -348,6 +368,7 @@ BUILDERS = {
     "gnb": make_gnb,
     "mlp": make_mlp,
     "dlp": make_dlp,
+    "catboost": make_catboost,
 }
 
 

@@ -154,7 +154,7 @@ python scripts/eda.py                                             # step 1: EDA 
 python scripts/step2_build_features.py                            # step 2: candidates cache
 python scripts/step3_feature_selection.py                         # step 3: GA selection -> work/feature_selection.json
 python scripts/step4_oof_disagreement.py                          # step 4: OOF + disagreement
-python scripts/step5_ensemble_weights.py                          # step 5: GA weights/offsets
+python scripts/step5_ensemble_weights.py                          # step 5: combiner (auto-selected) + temperatures
 python scripts/step6_final_package.py                             # step 6: holdout check + package
 
 # …or all at once:  python -m src.pipeline all --data data/data_snappy.parquet
@@ -164,4 +164,8 @@ python tests/test_smoke.py                                        # unit + e2e t
 
 The trainable package lives in `submission/` (`manifest.json`,
 `model.py`, `requirements.txt`, `artifacts/bundle.joblib` written by
-training). Zip its *contents* to submit.
+training). Each run also writes a uniquely named ZIP to
+`submissions/` (e.g. `metaiv_b2_20261225-143022_seed42_full_10members_stacking_lr_a1b2c3.zip`,
+registered in `submissions/INDEX.md`) — upload that file. On a
+workstation (many cores / lots of RAM), add `--preset workstation`
+to use all cores and larger training caps.
