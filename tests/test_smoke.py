@@ -130,6 +130,90 @@ def test_forest_payload_parity():
     assert np.max(np.abs(outs - ref)) < 1e-9
 
 
+def test_boosting_bagging_members_parity():
+    """Bagged-boosting boosters + ExtraTrees payload == sklearn probs."""
+    import warnings
+    warnings.filterwarnings("ignore")
+    from src.models import make_member, predict_proba_aligned
+    from src.train import convert_member
+    df = make_synthetic(n=2000, p=12, seed=13)
+    cols = [c for c in df.columns if c != "label"]
+    X = df[cols].to_numpy(dtype=np.float32)
+    y = df["label"].to_numpy()
+    b = RowFeatureBuilder(n_interaction_pairs=0, use_interactions=False)
+    b.fit(X, y, feature_names=cols)
+    Z = b.transform(X)
+    spec = importlib.util.spec_from_file_location(
+        "pkg_model_bag", ROOT / "submission/model.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    m = mod.Model.__new__(mod.Model)
+    for name in ("lgbm_bagged", "extratrees"):
+        est = make_member(name, seed=3, n_jobs=2, level="fast")
+        est.fit(Z, y)
+        ref = predict_proba_aligned(est, Z[:100])
+        _, kind, payload, cidx = convert_member(name, est)
+        outs = np.array([m._member_probs(kind, payload, cidx, Z[i:i + 1])[0]
+                         for i in range(100)])
+        assert np.max(np.abs(outs - ref)) < 1e-9, name
+
+
+def test_stepwise_pipeline_checkpoint_reuse():
+    """Stepwise stages cache results; reruns skip recomputation."""
+    df = make_synthetic(n=4000, p=20, seed=17)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        data_csv = tmp / "synthetic.csv"
+        df.to_csv(data_csv, index=False)
+        work = tmp / "work"
+        out_pkg = tmp / "submission"
+        reports = tmp / "reports"
+        common = [sys.executable, "-m", "src.pipeline", "all",
+                  "--data", str(data_csv), "--work-dir", str(work),
+                  "--reports", str(reports), "--out", str(out_pkg),
+                  "--quick", "--seed", "17",
+                  "--members", "lgbm_a,lgbm_bagged,extratrees,logreg"]
+        t0 = time.time()
+        res = subprocess.run(common, cwd=ROOT, capture_output=True,
+                             text=True, timeout=1200)
+        print(res.stdout[-2500:])
+        if res.returncode != 0:
+            print(res.stderr[-2500:])
+        assert res.returncode == 0, "stepwise pipeline failed"
+        for fname in ("meta.json", "builder.joblib", "X_train_candidates.npy",
+                      "feature_selection.json", "oof_probs.npz",
+                      "ensemble_weights.json", "holdout_eval.json"):
+            assert (work / fname).exists(), fname
+        first_s = time.time() - t0
+
+        # Second run: checkpoints reused (selection GA + OOF skipped,
+        # holdout not re-evaluated).
+        res2 = subprocess.run(common, cwd=ROOT, capture_output=True,
+                              text=True, timeout=1200)
+        print(res2.stdout[-1500:])
+        assert res2.returncode == 0, "stepwise pipeline rerun failed"
+        assert "already selected" in res2.stdout
+        assert "OOF probabilities already stored" in res2.stdout
+        assert "not re-evaluated" in res2.stdout
+
+        # Package loads and predicts per-row like the harness.
+        from ea_sdk.replay import run_self_contained_section, validate_manifest
+        validate_manifest(out_pkg)
+        spec = importlib.util.spec_from_file_location(
+            "pkg_model_step", out_pkg / "model.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        model = mod.Model(str(out_pkg / "artifacts"))
+        model.reset(0)
+        features = df.drop(columns=["label"])
+        scored = run_self_contained_section(
+            model, features, int(0.8 * len(df)), int(0.8 * len(df)) + 100)
+        preds = [p for _, p in scored]
+        assert all(p in (-1, 0, 1) and isinstance(p, int) for p in preds)
+        print(f"Stepwise ok: first={first_s:.0f}s, "
+              f"selected={len(json.loads((work / 'feature_selection.json').read_text())['selected_idx'])} features")
+
+
 def test_end_to_end_quick_package():
     df = make_synthetic(n=8000, p=30, seed=7)
     with tempfile.TemporaryDirectory() as tmp:
@@ -179,6 +263,8 @@ ALL = [
     test_package_transform_parity,
     test_ga_weights_improve_oof,
     test_forest_payload_parity,
+    test_boosting_bagging_members_parity,
+    test_stepwise_pipeline_checkpoint_reuse,
     test_end_to_end_quick_package,
 ]
 

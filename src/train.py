@@ -104,8 +104,8 @@ def load_data(path: Path) -> pd.DataFrame:
 
 
 def fit_member(name, X, y, cfg: TrainConfig, seed_offset=0):
-    """Fit one member; RandomForest trains on a stratified subsample."""
-    if name == "random_forest" and len(y) > cfg.rf_max_rows:
+    """Fit one member; forest members train on a stratified subsample."""
+    if name in ("random_forest", "extratrees") and len(y) > cfg.rf_max_rows:
         idx = stratified_subsample_idx(y, np.arange(len(y)), cfg.rf_max_rows,
                                        cfg.seed + seed_offset)
         est = make_member(name, seed=cfg.seed + seed_offset, n_jobs=cfg.n_jobs,
@@ -170,7 +170,11 @@ def convert_member(name, est):
     if name in ("lgbm_a", "lgbm_b"):
         # Booster columns follow sorted-class order == est.classes_ order.
         return (name, "booster", est.booster_, member_class_idx(est))
-    if name == "random_forest":
+    if name == "lgbm_bagged":
+        # BaggingClassifier of LGBMs -> average of raw boosters at inference.
+        boosters = [e.booster_ for e in est.estimators_]
+        return (name, "boosters", boosters, member_class_idx(est))
+    if name in ("random_forest", "extratrees"):
         return (name, "forest", _forest_payload(est), member_class_idx(est))
     return (name, "sklearn", est, member_class_idx(est))
 

@@ -1,10 +1,19 @@
 """Ensemble member factories.
 
-Members (user-requested + one extra linear for diversity):
+Boosting members (gradient boosting):
   lgbm_a        LightGBM, balanced class weights, colsample 0.8
   lgbm_b        LightGBM multiclassova, natural priors, colsample 0.65
                 (different objective/geometry -> decorrelated errors)
+  lgbm_bagged   Bagging (bootstrap aggregating) of 5 smaller LightGBMs:
+                variance reduction on top of boosting -- the classic
+                "bagged boosting" combination.
+
+Bagging members (bootstrap aggregating / randomized trees):
   random_forest sklearn RandomForest (capped depth/rows for size+speed)
+  extratrees    ExtraTrees: bagged trees with random split thresholds
+                (randomization decorrelates trees further than RF)
+
+Linear members:
   logreg        multinomial logistic regression on RobustScaler pipeline
   lda           LDA (second, very different linear rule; cheap)
 
@@ -17,14 +26,17 @@ from __future__ import annotations
 import numpy as np
 import lightgbm as lgb
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import BaggingClassifier, ExtraTreesClassifier, RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import RobustScaler
 
 LABELS = [-1, 0, 1]
-MEMBER_NAMES = ["lgbm_a", "lgbm_b", "random_forest", "logreg", "lda"]
+MEMBER_NAMES = ["lgbm_a", "lgbm_b", "lgbm_bagged", "random_forest",
+                "extratrees", "logreg", "lda"]
+# Members trained on a row subsample (fit_member handles the cap).
+TREE_SUBSAMPLE_MEMBERS = ("random_forest", "extratrees")
 
 
 def make_lgbm_a(seed=42, n_jobs=2, level="full"):
@@ -68,6 +80,45 @@ def make_lgbm_b(seed=42, n_jobs=2, level="full"):
     )
 
 
+def make_lgbm_bagged(seed=42, n_jobs=2, level="full"):
+    """Bagging of LightGBMs: bootstrap-aggregated boosting.
+
+    Each bag is a smaller LightGBM on a 70% bootstrap sample; averaging
+    bags reduces the variance of boosting without giving up its bias
+    advantage.  Package conversion stores the raw boosters (see
+    src/train.convert_member) so per-row inference stays fast.
+    """
+    if level == "fast":
+        n_bags, n_est, lr = 3, 120, 0.08
+    else:
+        n_bags, n_est, lr = 5, 220, 0.07
+    # Inner estimators single-threaded: parallelism happens across bags
+    # (BaggingClassifier n_jobs), avoiding nested thread thrash.
+    base = lgb.LGBMClassifier(
+        objective="multiclass",
+        n_estimators=n_est, learning_rate=lr, num_leaves=31,
+        min_child_samples=40, subsample=0.9, subsample_freq=1,
+        colsample_bytree=0.8, class_weight="balanced",
+        random_state=seed + 303, n_jobs=1, verbose=-1,
+    )
+    return BaggingClassifier(
+        estimator=base, n_estimators=n_bags, max_samples=0.7,
+        bootstrap=True, random_state=seed + 404, n_jobs=n_jobs,
+    )
+
+
+def make_extratrees(seed=42, n_jobs=2, level="full"):
+    if level == "fast":
+        return ExtraTreesClassifier(
+            n_estimators=50, max_depth=12, min_samples_leaf=10,
+            max_features="sqrt", class_weight="balanced",
+            random_state=seed + 505, n_jobs=n_jobs)
+    return ExtraTreesClassifier(
+        n_estimators=140, max_depth=15, min_samples_leaf=10,
+        max_features="sqrt", class_weight="balanced",
+        random_state=seed + 505, n_jobs=n_jobs)
+
+
 def make_random_forest(seed=42, n_jobs=2, level="full"):
     if level == "fast":
         return RandomForestClassifier(
@@ -101,7 +152,9 @@ def make_lda(seed=42, n_jobs=2, level="full"):
 BUILDERS = {
     "lgbm_a": make_lgbm_a,
     "lgbm_b": make_lgbm_b,
+    "lgbm_bagged": make_lgbm_bagged,
     "random_forest": make_random_forest,
+    "extratrees": make_extratrees,
     "logreg": make_logreg,
     "lda": make_lda,
 }

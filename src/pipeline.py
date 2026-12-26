@@ -1,0 +1,720 @@
+"""Step-by-step, resumable pipeline with on-disk checkpoints.
+
+The monolithic runner (src/train.py) recomputes everything on every
+invocation.  The GA feature selection in particular is the long step,
+so this module splits the work into stages that each store their
+result in a work directory; later stages load earlier checkpoints
+instead of recomputing them, and a stage is skipped automatically
+when its inputs (fingerprinted) have not changed:
+
+  step 1  EDA                 scripts/eda.py                  (existing)
+  step 2  features            scripts/step2_build_features.py
+          -> work/meta.json, builder.joblib,
+             X_train_candidates.npy, y_train.npy
+  step 3  feature selection   scripts/step3_feature_selection.py
+          -> work/feature_selection.json      <-- run once, reuse forever
+  step 4  OOF + disagreement  scripts/step4_oof_disagreement.py
+          -> work/oof_probs.npz, work/oof_meta.json
+  step 5  ensemble weights    scripts/step5_ensemble_weights.py
+          -> work/ensemble_weights.json
+  step 6  final fit + package scripts/step6_final_package.py
+          -> work/holdout_eval.json, submission package
+
+Or run everything (with checkpoint reuse) in one go:
+  python -m src.pipeline all --data data/data_snappy.parquet
+
+Re-run a stage from scratch with --force.  Changing a relevant option
+(e.g. --members, --quick, GA sizes, --seed) changes the stage
+fingerprint and forces recomputation of that stage and downstream
+stages that depend on it.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from ea_sdk.metrics import evaluate as sdk_evaluate  # noqa: E402
+from src.config import TrainConfig  # noqa: E402
+from src.disagreement import disagreement_report, format_markdown  # noqa: E402
+from src.features import RowFeatureBuilder  # noqa: E402
+from src.ga import optimize_ensemble_weights, optimize_feature_mask  # noqa: E402
+from src.models import LABELS, make_member, predict_proba_aligned  # noqa: E402
+from src.outliers import extreme_row_mask, fit_robust_z, isolation_row_mask  # noqa: E402
+from src.scoring_fast import (  # noqa: E402
+    combine_probs, fast_score, predict_codes_from_probs, to_codes,
+)
+from src.train import (  # noqa: E402
+    build_bundle, fit_member, load_data, stratified_subsample_idx,
+)
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+class StageError(RuntimeError):
+    pass
+
+
+# ----------------------------------------------------------------------
+# Config / fingerprints / checkpoint IO
+# ----------------------------------------------------------------------
+def build_cfg(args) -> TrainConfig:
+    cfg = TrainConfig(seed=getattr(args, "seed", 42),
+                      n_jobs=getattr(args, "n_jobs", 2),
+                      final_fit=getattr(args, "final_fit", "full"))
+    cfg.skip_ga_features = getattr(args, "no_ga_features", False)
+    cfg.skip_ga_weights = getattr(args, "no_ga_weights", False)
+    cfg.drop_extreme_rows = getattr(args, "drop_extreme_rows", False)
+    cfg.isolation_filter = getattr(args, "isolation_filter", False)
+    members = getattr(args, "members", "") or ""
+    if members:
+        cfg.members = tuple(m.strip() for m in members.split(",") if m.strip())
+    if getattr(args, "quick", False):
+        cfg.apply_quick()
+    return cfg
+
+
+def add_common_arguments(parser):
+    parser.add_argument("--data", type=Path, default=ROOT / "data/data_snappy.parquet")
+    parser.add_argument("--work-dir", type=Path, default=Path("work"))
+    parser.add_argument("--reports", type=Path, default=ROOT / "reports")
+    parser.add_argument("--out", type=Path, default=ROOT / "submission")
+    parser.add_argument("--quick", action="store_true", help="tiny configs for smoke runs")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--n-jobs", type=int, default=2)
+    parser.add_argument("--final-fit", choices=["full", "train80"], default="full")
+    parser.add_argument("--members", type=str, default="",
+                        help="comma list subset of ensemble members")
+    parser.add_argument("--no-ga-features", action="store_true")
+    parser.add_argument("--no-ga-weights", action="store_true")
+    parser.add_argument("--drop-extreme-rows", action="store_true")
+    parser.add_argument("--isolation-filter", action="store_true")
+    parser.add_argument("--force", action="store_true",
+                        help="recompute this stage even if a checkpoint exists")
+    return parser
+
+
+def _hash_obj(obj) -> str:
+    blob = json.dumps(obj, sort_keys=True, default=str).encode()
+    return hashlib.sha256(blob).hexdigest()[:16]
+
+
+def _sample_hash(X_raw: np.ndarray) -> str:
+    step = max(1, len(X_raw) // 1000)
+    sample = np.ascontiguousarray(X_raw[::step])
+    return hashlib.sha256(sample.tobytes()).hexdigest()[:16]
+
+
+def _save_json(path: Path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, default=str))
+
+
+def _load_json(path: Path):
+    return json.loads(Path(path).read_text())
+
+
+def _builder_cfg_dict(cfg: TrainConfig) -> dict:
+    return {
+        "clip_lo_q": cfg.clip_lo_q, "clip_hi_q": cfg.clip_hi_q,
+        "skew_threshold": cfg.skew_threshold,
+        "use_missing_indicators": cfg.use_missing_indicators,
+        "use_abs": cfg.use_abs, "use_signed_log": cfg.use_signed_log,
+        "use_squares": cfg.use_squares, "use_row_aggs": cfg.use_row_aggs,
+        "use_interactions": cfg.use_interactions,
+        "n_interaction_pairs": cfg.n_interaction_pairs,
+        "pair_screen_rows": cfg.pair_screen_rows, "seed": cfg.seed,
+    }
+
+
+def _make_builder(cfg: TrainConfig) -> RowFeatureBuilder:
+    d = _builder_cfg_dict(cfg)
+    return RowFeatureBuilder(**d)
+
+
+def _builder_from_params(params, cfg: TrainConfig) -> RowFeatureBuilder:
+    b = _make_builder(cfg)
+    b.params_ = params
+    return b
+
+
+def _meta_fingerprint(cfg, columns, n, val_start, sample_hash) -> str:
+    return _hash_obj({
+        "builder": _builder_cfg_dict(cfg),
+        "columns": list(columns), "n": int(n), "val_start": int(val_start),
+        "sample_hash": sample_hash, "val_frac": cfg.val_frac,
+        "drop_extreme_rows": cfg.drop_extreme_rows,
+        "isolation_filter": cfg.isolation_filter,
+    })
+
+
+def _load_meta(work: Path) -> dict:
+    meta_path = work / "meta.json"
+    if not meta_path.exists():
+        raise StageError(
+            f"No checkpoint meta in {work}. Run step 2 first:\n"
+            "  python scripts/step2_build_features.py")
+    return _load_json(meta_path)
+
+
+def _load_builder(work: Path, cfg: TrainConfig) -> RowFeatureBuilder:
+    ckpt = joblib.load(work / "builder.joblib")
+    return _builder_from_params(ckpt["params"], cfg)
+
+
+def _load_selection(work: Path) -> dict:
+    path = work / "feature_selection.json"
+    if not path.exists():
+        raise StageError(
+            f"No feature selection in {work}. Run step 3 first:\n"
+            "  python scripts/step3_feature_selection.py")
+    sel = _load_json(path)
+    meta = _load_meta(work)
+    if sel.get("meta_fingerprint") != meta["fingerprint"]:
+        raise StageError(
+            "Stored feature selection was made for different data/config "
+            "(meta fingerprint mismatch). Re-run step 3 with --force.")
+    return sel
+
+
+# ----------------------------------------------------------------------
+# Step 2: build candidate features (fit builder, cache matrices)
+# ----------------------------------------------------------------------
+def stage_features(args) -> dict:
+    cfg = build_cfg(args)
+    work = Path(args.work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    log(f"Loading {args.data} (for fingerprint + builder fit) ...")
+    df = load_data(Path(args.data))
+    columns = [c for c in df.columns if c != "label"]
+    y_all = df["label"].to_numpy(dtype=int)
+    X_raw = df[columns].to_numpy(dtype=np.float32)
+    n = len(df)
+    val_start = int(n * (1 - cfg.val_frac))
+    fp = _meta_fingerprint(cfg, columns, n, val_start, _sample_hash(X_raw))
+
+    meta_path = work / "meta.json"
+    needed = [meta_path, work / "builder.joblib",
+              work / "X_train_candidates.npy", work / "y_train.npy"]
+    if (not args.force and meta_path.exists()
+            and all(p.exists() for p in needed)
+            and _load_json(meta_path).get("fingerprint") == fp):
+        log("Stage 2 checkpoint valid -- skipping feature building "
+            "(use --force to rebuild).")
+        return _load_json(meta_path)
+
+    log(f"Fitting feature builder on first {val_start} rows ...")
+    builder = _make_builder(cfg)
+    builder.fit(X_raw[:val_start], y_all[:val_start], feature_names=columns)
+    cand_names = builder.feature_names()
+    X_cand = builder.transform(X_raw[:val_start])
+    y_tr = y_all[:val_start]
+    assert X_cand.shape[1] == len(cand_names)
+
+    keep = np.ones(val_start, dtype=bool)
+    if cfg.drop_extreme_rows:
+        med, iqr = fit_robust_z(X_raw[:val_start])
+        keep &= ~extreme_row_mask(X_raw[:val_start], med, iqr, cfg.extreme_z)
+    if cfg.isolation_filter:
+        keep &= ~isolation_row_mask(X_raw[:val_start], X_raw[:val_start],
+                                    seed=cfg.seed,
+                                    contamination=cfg.isolation_contamination)
+    dropped = int((~keep).sum())
+    if dropped:
+        X_cand, y_tr = X_cand[keep], y_tr[keep]
+        log(f"Outlier filter dropped {dropped} training rows "
+            "(holdout is never filtered)")
+
+    np.save(work / "X_train_candidates.npy", X_cand.astype(np.float32))
+    np.save(work / "y_train.npy", y_tr.astype(np.int64))
+    joblib.dump({"params": builder.params_, "config": _builder_cfg_dict(cfg),
+                 "fingerprint": fp}, work / "builder.joblib", compress=3)
+    meta = {
+        "fingerprint": fp,
+        "sample_hash": _sample_hash(X_raw),
+        "columns": columns, "n_rows": int(n), "val_start": int(val_start),
+        "n_train_cached": int(len(y_tr)), "n_candidates": int(X_cand.shape[1]),
+        "candidate_names": cand_names,
+        "dropped_train_rows": dropped,
+        "builder_config": _builder_cfg_dict(cfg),
+        "drop_extreme_rows": bool(cfg.drop_extreme_rows),
+        "isolation_filter": bool(cfg.isolation_filter),
+    }
+    _save_json(meta_path, meta)
+    # Downstream checkpoints were computed against the old meta: clear them.
+    for stale in ("feature_selection.json", "oof_probs.npz",
+                  "oof_meta.json", "ensemble_weights.json", "holdout_eval.json"):
+        p = work / stale
+        if p.exists():
+            p.unlink()
+    log(f"Step 2 done: {X_cand.shape[1]} candidate features x {len(y_tr)} rows "
+        f"cached in {work}. Next: step 3 feature selection.")
+    return meta
+
+
+# ----------------------------------------------------------------------
+# Step 3: GA feature selection (the long step -- result is stored)
+# ----------------------------------------------------------------------
+def _ga_fingerprint(meta_fp, cfg) -> str:
+    return _hash_obj({
+        "meta": meta_fp, "skip": cfg.skip_ga_features,
+        "pop": cfg.ga_feature_pop, "gens": cfg.ga_feature_gens,
+        "eval_train_rows": cfg.ga_eval_train_rows,
+        "eval_val_rows": cfg.ga_eval_val_rows,
+        "min_features": cfg.ga_min_features, "seed": cfg.seed,
+        "quick": cfg.quick,
+    })
+
+
+def stage_select(args) -> dict:
+    cfg = build_cfg(args)
+    work = Path(args.work_dir)
+    meta = _load_meta(work)
+    sel_path = work / "feature_selection.json"
+    ga_fp = _ga_fingerprint(meta["fingerprint"], cfg)
+    if not args.force and sel_path.exists():
+        sel = _load_json(sel_path)
+        if sel.get("ga_fingerprint") == ga_fp:
+            log(f"Step 3 checkpoint valid -- {len(sel['selected_idx'])} features "
+                "already selected (use --force to rerun the GA).")
+            return sel
+
+    cand_names = meta["candidate_names"]
+    y = np.load(work / "y_train.npy")
+    # Materialize only the GA evaluation rows in RAM (candidates stay memmap).
+    rng = np.random.default_rng(cfg.seed)
+    tr_parts, va_parts = [], []
+    for lab in LABELS:
+        sub = np.where(y == lab)[0]
+        rng.shuffle(sub)
+        cut = int(0.8 * len(sub))
+        tr_parts.append(sub[:cut])
+        va_parts.append(sub[cut:])
+    ga_tr = stratified_subsample_idx(y, np.concatenate(tr_parts),
+                                     cfg.ga_eval_train_rows, cfg.seed)
+    ga_va = stratified_subsample_idx(y, np.concatenate(va_parts),
+                                     cfg.ga_eval_val_rows, cfg.seed + 1)
+    X_cand = np.load(work / "X_train_candidates.npy", mmap_mode="r")
+    X_ga_tr = np.asarray(X_cand[ga_tr])
+    X_ga_va = np.asarray(X_cand[ga_va])
+    y_ga_tr, y_ga_va = y[ga_tr], y[ga_va]
+    log(f"GA rows: train={len(ga_tr)}, val={len(ga_va)}; "
+        f"candidates={X_cand.shape[1]}")
+
+    if cfg.skip_ga_features:
+        selected_idx = np.arange(X_cand.shape[1])
+        sel = {
+            "meta_fingerprint": meta["fingerprint"], "ga_fingerprint": ga_fp,
+            "method": "all candidates (--no-ga-features)",
+            "n_candidates": int(X_cand.shape[1]),
+            "selected_idx": [int(i) for i in selected_idx],
+            "selected_names": [cand_names[i] for i in selected_idx],
+        }
+        log("Skipping GA: keeping all candidate features.")
+    else:
+        def fitness(mask):
+            est = make_member("lgbm_a", seed=cfg.seed, n_jobs=cfg.n_jobs, level="fast")
+            est.fit(X_ga_tr[:, mask], y_ga_tr)
+            proba = predict_proba_aligned(est, X_ga_va[:, mask])
+            pred = np.array(LABELS)[np.argmax(proba, axis=1)]
+            return fast_score(y_ga_va, pred)["score"] - 1e-5 * int(mask.sum())
+
+        mask, ga_fit, ga_hist = optimize_feature_mask(
+            fitness, X_cand.shape[1], seed=cfg.seed,
+            pop_size=cfg.ga_feature_pop, generations=cfg.ga_feature_gens,
+            min_features=min(cfg.ga_min_features, X_cand.shape[1]))
+        selected_idx = np.where(mask)[0]
+        sel = {
+            "meta_fingerprint": meta["fingerprint"], "ga_fingerprint": ga_fp,
+            "method": "GA binary mask, fast-LGBM proxy fitness",
+            "ga_best_fitness": ga_fit, "ga_history_best": ga_hist,
+            "n_candidates": int(X_cand.shape[1]),
+            "selected_idx": [int(i) for i in selected_idx],
+            "selected_names": [cand_names[i] for i in selected_idx],
+        }
+        log(f"GA selected {len(selected_idx)}/{X_cand.shape[1]} features "
+            f"(proxy fitness {ga_fit:.4f}). Stored in {sel_path} -- "
+            "rerunning later steps will reuse it.")
+    _save_json(sel_path, sel)
+    # OOF/weights/holdout depend on the selection: invalidate them.
+    for stale in ("oof_probs.npz", "oof_meta.json",
+                  "ensemble_weights.json", "holdout_eval.json"):
+        p = work / stale
+        if p.exists():
+            p.unlink()
+    log("Step 3 done. Next: step 4 OOF.")
+    return sel
+
+
+# ----------------------------------------------------------------------
+# Step 4: OOF probabilities + disagreement (on selected features)
+# ----------------------------------------------------------------------
+def _oof_fingerprint(meta, sel, cfg) -> str:
+    return _hash_obj({
+        "meta": meta["fingerprint"],
+        "selection": sel.get("ga_fingerprint"),
+        "selected_idx": sel["selected_idx"],
+        "members": list(cfg.members), "oof_splits": cfg.oof_splits,
+        "member_level": cfg.member_level, "seed": cfg.seed,
+        "rf_max_rows": cfg.rf_max_rows,
+    })
+
+
+def stage_oof(args) -> dict:
+    cfg = build_cfg(args)
+    work = Path(args.work_dir)
+    reports = Path(args.reports)
+    reports.mkdir(parents=True, exist_ok=True)
+    meta = _load_meta(work)
+    sel = _load_selection(work)
+    oof_fp = _oof_fingerprint(meta, sel, cfg)
+    npz_path, meta_path = work / "oof_probs.npz", work / "oof_meta.json"
+
+    if not args.force and npz_path.exists() and meta_path.exists():
+        om = _load_json(meta_path)
+        if om.get("fingerprint") == oof_fp:
+            log("Step 4 checkpoint valid -- OOF probabilities already stored.")
+            return om
+
+    y = np.load(work / "y_train.npy")
+    X_cand = np.load(work / "X_train_candidates.npy", mmap_mode="r")
+    X_sel = np.asarray(X_cand[:, np.asarray(sel["selected_idx"])])
+    log(f"OOF: {cfg.oof_splits} folds x {list(cfg.members)} on "
+        f"{X_sel.shape} selected features ...")
+    from sklearn.model_selection import StratifiedKFold
+    probs = {name: np.zeros((len(y), 3), dtype=np.float32) for name in cfg.members}
+    skf = StratifiedKFold(n_splits=cfg.oof_splits, shuffle=True, random_state=cfg.seed)
+    for fold, (f_tr, f_va) in enumerate(skf.split(X_sel, y)):
+        for name in cfg.members:
+            t0 = time.time()
+            est = fit_member(name, X_sel[f_tr], y[f_tr], cfg, seed_offset=fold)
+            probs[name][f_va] = predict_proba_aligned(est, X_sel[f_va]).astype(np.float32)
+            log(f"  fold {fold} {name}: {time.time()-t0:.1f}s")
+    np.savez(npz_path, **probs)
+    om = {"fingerprint": oof_fp, "members": list(cfg.members),
+          "meta_fingerprint": meta["fingerprint"],
+          "selection_ga_fingerprint": sel.get("ga_fingerprint")}
+    _save_json(meta_path, om)
+    dis = disagreement_report({k: v.astype(np.float64) for k, v in probs.items()}, y)
+    (reports / "disagreement.json").write_text(json.dumps(dis, indent=2))
+    (reports / "disagreement.md").write_text(format_markdown(dis))
+    log(f"Step 4 done. Disagreement: mean pairwise="
+        f"{dis['mean_pairwise_disagreement']:.3f}, oracle="
+        f"{dis['oracle_any_member_correct']['score']:.4f}, best member="
+        f"{dis['best_member']} ({dis['best_member_score']:.4f}). "
+        "Next: step 5 weights.")
+    return om
+
+
+# ----------------------------------------------------------------------
+# Step 5: GA ensemble weights + class offsets (from stored OOF)
+# ----------------------------------------------------------------------
+def stage_weights(args) -> dict:
+    cfg = build_cfg(args)
+    work = Path(args.work_dir)
+    reports = Path(args.reports)
+    reports.mkdir(parents=True, exist_ok=True)
+    meta_path = work / "oof_meta.json"
+    if not meta_path.exists():
+        raise StageError("No OOF checkpoint. Run step 4 first:\n"
+                         "  python scripts/step4_oof_disagreement.py")
+    om = _load_json(meta_path)
+    meta = _load_meta(work)
+    if om.get("meta_fingerprint") != meta["fingerprint"]:
+        raise StageError("OOF checkpoint is stale vs step-2 meta. "
+                         "Re-run steps 3-4 (or use --force).")
+    members = om["members"]
+    w_fp = _hash_obj({"oof": om["fingerprint"], "skip": cfg.skip_ga_weights,
+                      "pop": cfg.ga_weight_pop, "gens": cfg.ga_weight_gens,
+                      "quick": cfg.quick, "seed": cfg.seed})
+    w_path = work / "ensemble_weights.json"
+    if not args.force and w_path.exists():
+        w = _load_json(w_path)
+        if w.get("fingerprint") == w_fp:
+            log("Step 5 checkpoint valid -- ensemble weights already stored.")
+            return w
+
+    y = np.load(work / "y_train.npy")
+    with np.load(work / "oof_probs.npz") as z:
+        probs = {k: z[k].astype(np.float64) for k in members}
+    if cfg.skip_ga_weights:
+        weights = np.full(len(members), 1.0 / len(members))
+        offsets = np.zeros(3)
+        payload = {"fingerprint": w_fp, "members": members,
+                   "method": "equal weights (--no-ga-weights)",
+                   "weights": {k: float(x) for k, x in zip(members, weights)},
+                   "offsets": [0.0, 0.0, 0.0]}
+    else:
+        log("GA weights/offsets on stored OOF probabilities ...")
+        opt = optimize_ensemble_weights(
+            to_codes(y), [probs[k] for k in members], seed=cfg.seed,
+            pop_size=cfg.ga_weight_pop, generations=cfg.ga_weight_gens,
+            refine=True)
+        weights, offsets = opt["weights"], opt["offsets"]
+        payload = {"fingerprint": w_fp, "members": members,
+                   "method": "GA + pattern search on OOF",
+                   "oof_score": opt["oof_score"], "history": opt["history"],
+                   "weights": {k: float(x) for k, x in zip(members, weights)},
+                   "offsets": [float(x) for x in offsets]}
+        log(f"OOF ensemble score={opt['oof_score']:.4f} "
+            f"weights={ {k: round(float(x),3) for k,x in payload['weights'].items()} } "
+            f"offsets={np.round(offsets,3).tolist()}")
+    _save_json(w_path, payload)
+    for stale in ("holdout_eval.json",):
+        p = work / stale
+        if p.exists():
+            p.unlink()
+    dis = disagreement_report(probs, y, weights=weights, offsets=offsets)
+    (reports / "disagreement.json").write_text(json.dumps(dis, indent=2))
+    (reports / "disagreement.md").write_text(format_markdown(dis))
+    log("Step 5 done. Next: step 6 final fit + package.")
+    return payload
+
+
+# ----------------------------------------------------------------------
+# Step 6: final fits, single holdout check, package writing
+# ----------------------------------------------------------------------
+def stage_final(args) -> dict:
+    cfg = build_cfg(args)
+    work = Path(args.work_dir)
+    reports = Path(args.reports)
+    reports.mkdir(parents=True, exist_ok=True)
+    out = Path(args.out)
+    artifacts = out / "artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True)
+
+    meta = _load_meta(work)
+    sel = _load_selection(work)
+    w_path = work / "ensemble_weights.json"
+    if not w_path.exists():
+        log("No step-5 checkpoint yet -- running it now.")
+        stage_weights(args)
+    wpayload = _load_json(w_path)
+    members = list(wpayload["members"])
+    # Rebuild cfg restricted to the checkpointed member set/order.
+    cfg.members = tuple(members)
+    weights = np.array([wpayload["weights"][k] for k in members], dtype=np.float64)
+    offsets = np.array(wpayload["offsets"], dtype=np.float64)
+    selected_idx = np.asarray(sel["selected_idx"], dtype=np.int64)
+    final_fp = _hash_obj({
+        "meta": meta["fingerprint"], "selection": sel.get("ga_fingerprint"),
+        "weights": wpayload.get("fingerprint"), "members": members,
+        "final_fit": cfg.final_fit, "member_level": cfg.member_level,
+        "seed": cfg.seed, "rf_max_rows": cfg.rf_max_rows,
+    })
+
+    log(f"Loading {args.data} for final fits (fingerprint check) ...")
+    df = load_data(Path(args.data))
+    columns = meta["columns"]
+    y_all = df["label"].to_numpy(dtype=int)
+    X_raw = df[columns].to_numpy(dtype=np.float32)
+    if _sample_hash(X_raw) != meta["sample_hash"]:
+        raise StageError("Data file content differs from step-2 checkpoint "
+                         "(sample hash mismatch). Re-run from step 2.")
+
+    builder = _load_builder(work, cfg)
+    y_tr_cache = np.load(work / "y_train.npy")
+    X_tr_sel = None
+
+    def load_train_selected():
+        X_cand = np.load(work / "X_train_candidates.npy", mmap_mode="r")
+        return np.asarray(X_cand[:, selected_idx])
+
+    ho_path = work / "holdout_eval.json"
+    holdout_eval = None
+    if ho_path.exists() and not args.force:
+        cached = _load_json(ho_path)
+        if cached.get("fingerprint") == final_fp:
+            holdout_eval = cached
+            log(f"Step 6 holdout checkpoint valid -- cached holdout score "
+                f"{cached['ensemble']['score']:.4f} (not re-evaluated; "
+                "--force to re-evaluate).")
+
+    fitted80 = None
+    if holdout_eval is None:
+        log("Fitting members on cached train80 selected features and "
+            "evaluating ONCE on the last-20% holdout ...")
+        X_tr_sel = load_train_selected()
+        val_start = int(meta["val_start"])
+        y_ho = y_all[val_start:]
+        X_ho = builder.transform(X_raw[val_start:])[:, selected_idx]
+        fitted80, ho_probs = [], {}
+        for name in members:
+            t0 = time.time()
+            est = fit_member(name, X_tr_sel, y_tr_cache, cfg, seed_offset=99)
+            fitted80.append((name, est))
+            ho_probs[name] = predict_proba_aligned(est, X_ho)
+            log(f"  fit {name} on train80: {time.time()-t0:.1f}s")
+        ens = combine_probs([ho_probs[k] for k in members], weights)
+        pred = np.array(LABELS)[predict_codes_from_probs(ens, offsets)]
+        ev = sdk_evaluate(y_ho, pred)
+        holdout_eval = {
+            "fingerprint": final_fp,
+            "ensemble": ev,
+            "per_member_scores": {
+                k: sdk_evaluate(y_ho, np.array(LABELS)[np.argmax(v, axis=1)])["score"]
+                for k, v in ho_probs.items()},
+            "constant0_baseline_score": sdk_evaluate(y_ho, np.full(len(y_ho), 0))["score"],
+        }
+        _save_json(ho_path, holdout_eval)
+        log(f"HOLDOUT score={ev['score']:.4f} AUC={ev['auc']:.4f} "
+            f"MacroF1={ev['macro_f1']:.4f} MCC={ev['mcc']:.4f} "
+            f"(constant-0={holdout_eval['constant0_baseline_score']:.4f})")
+
+    fallback_label = int(pd.Series(y_all).mode().iloc[0])
+    if cfg.final_fit == "full":
+        log("Refitting builder values + members on 100% of data "
+            "(structure/mask/weights frozen) ...")
+        builder_final = RowFeatureBuilder(seed=cfg.seed,
+                                          clip_lo_q=cfg.clip_lo_q,
+                                          clip_hi_q=cfg.clip_hi_q)
+        builder_final.params_ = dict(builder.params_)
+        builder_final.refit_values_only(X_raw)
+        X_full = builder_final.transform(X_raw)[:, selected_idx]
+        y_full = y_all
+        if cfg.drop_extreme_rows or cfg.isolation_filter:
+            keep = np.ones(len(y_full), dtype=bool)
+            if cfg.drop_extreme_rows:
+                med, iqr = fit_robust_z(X_raw)
+                keep &= ~extreme_row_mask(X_raw, med, iqr, cfg.extreme_z)
+            if cfg.isolation_filter:
+                keep &= ~isolation_row_mask(X_raw, X_raw, seed=cfg.seed,
+                                            contamination=cfg.isolation_contamination)
+            X_full, y_full = X_full[keep], y_full[keep]
+        fitted_final = []
+        for name in members:
+            t0 = time.time()
+            est = fit_member(name, X_full, y_full, cfg, seed_offset=7)
+            fitted_final.append((name, est))
+            log(f"  full-fit {name}: {time.time()-t0:.1f}s")
+        del X_full
+        bundle_builder = builder_final
+    else:
+        if fitted80 is None:
+            log("Final fit = train80 (holdout cached; refitting members "
+                "for the bundle without re-evaluating) ...")
+            if X_tr_sel is None:
+                X_tr_sel = load_train_selected()
+            fitted80 = [(name, fit_member(name, X_tr_sel, y_tr_cache, cfg,
+                                          seed_offset=99)) for name in members]
+        fitted_final = fitted80
+        bundle_builder = builder
+
+    # Prune near-zero-weight members from the package, renormalize.
+    keep_mask = weights >= 0.005
+    if keep_mask.sum() == 0:
+        keep_mask[int(np.argmax(weights))] = True
+    pruned = [members[i] for i in range(len(members)) if not keep_mask[i]]
+    if pruned:
+        log(f"Pruning near-zero-weight members from package: {pruned}")
+        fitted_final = [m for m, k in zip(fitted_final, keep_mask) if k]
+        weights = weights[keep_mask]
+        weights = weights / weights.sum()
+
+    template = ROOT / "submission"
+    for fname in ("model.py", "manifest.json", "requirements.txt"):
+        src_f, dst_f = template / fname, out / fname
+        if src_f.resolve() != dst_f.resolve():
+            shutil.copyfile(src_f, dst_f)
+    bundle = build_bundle(columns, bundle_builder, selected_idx, fitted_final,
+                          weights, offsets, fallback_label)
+    bundle_path = artifacts / "bundle.joblib"
+    joblib.dump(bundle, bundle_path, compress=3)
+    size_mb = bundle_path.stat().st_size / 1e6
+    if size_mb > 180:
+        log(f"WARNING bundle is {size_mb:.0f} MB -- close to the 200 MB "
+            "ZIP limit. Reduce RF/ExtraTrees size or LightGBM estimators.")
+    log(f"Package written to {out} (bundle {size_mb:.1f} MB)")
+
+    # Per-row parity + latency through the packaged Model.
+    spec = importlib.util.spec_from_file_location("submission_model_check", out / "model.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    pkg = mod.Model(str(artifacts))
+    pkg.reset(cfg.seed)
+    val_start = int(meta["val_start"])
+    check_n = min(200, len(df) - val_start)
+    ref_X = bundle_builder.transform(X_raw[val_start:val_start + check_n])[:, selected_idx]
+    ref_probs = combine_probs(
+        [predict_proba_aligned(est, ref_X) for _, est in fitted_final], weights)
+    ref_pred = np.array(LABELS)[predict_codes_from_probs(ref_probs, offsets)]
+    t0 = time.time()
+    pkg_pred = []
+    for i in range(check_n):
+        window = df[columns].iloc[val_start + i:val_start + i + 1].copy(deep=True).reset_index(drop=True)
+        pkg_pred.append(pkg.update(window, i))
+    latency_ms = (time.time() - t0) / check_n * 1000.0
+    parity = float(np.mean(np.array(pkg_pred) == ref_pred))
+    package_info = {
+        "fingerprint": final_fp, "bundle_size_mb": size_mb,
+        "label_parity_vs_inmemory": parity,
+        "mean_latency_ms_per_row": latency_ms,
+        "estimated_52908_row_latency_s": latency_ms * 52908 / 1000.0,
+        "pruned_members": pruned,
+    }
+    _save_json(work / "package_info.json", package_info)
+    final_summary = {
+        "meta_fingerprint": meta["fingerprint"],
+        "n_candidates": meta["n_candidates"], "n_selected": int(len(selected_idx)),
+        "selected_names": sel["selected_names"],
+        "members": members, "weights": wpayload["weights"],
+        "offsets": wpayload["offsets"],
+        "holdout": holdout_eval, "package": package_info,
+        "config": vars(cfg),
+    }
+    _save_json(reports / "final_summary.json", final_summary)
+    log(f"Step 6 done. Parity={parity:.3f}, latency={latency_ms:.1f} ms/row "
+        f"(~{latency_ms * 52908 / 1000:.0f}s / 52,908 rows).")
+    log("To submit: cd submission && zip -r ../my_submission.zip "
+        "manifest.json model.py artifacts requirements.txt")
+    return final_summary
+
+
+def run_all(args):
+    stage_features(args)
+    stage_select(args)
+    stage_oof(args)
+    stage_weights(args)
+    return stage_final(args)
+
+
+# ----------------------------------------------------------------------
+# CLI
+# ----------------------------------------------------------------------
+def main(argv=None):
+    common = argparse.ArgumentParser(add_help=False)
+    add_common_arguments(common)
+    parser = argparse.ArgumentParser(
+        description="Step-by-step resumable Benchmark-2 pipeline "
+                    "(see src/pipeline.py docstring).")
+    sub = parser.add_subparsers(dest="stage", required=True)
+    for name in ("features", "select", "oof", "weights", "final", "all"):
+        sub.add_parser(name, parents=[common])
+    args = parser.parse_args(argv)
+    fn = {"features": stage_features, "select": stage_select,
+          "oof": stage_oof, "weights": stage_weights,
+          "final": stage_final, "all": run_all}[args.stage]
+    try:
+        fn(args)
+    except StageError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        raise SystemExit(2)
+
+
+if __name__ == "__main__":
+    main()

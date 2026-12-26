@@ -142,11 +142,20 @@ inference-budget notes: [`docs/METHOD.md`](docs/METHOD.md).
 
 ```bash
 git lfs pull
-python3.12 -m venv .venv && .venv/bin/pip install -r requirements-training.txt
-.venv/bin/python scripts/eda.py                                   # EDA -> reports/
-.venv/bin/python -m src.train --data data/data_snappy.parquet --quick   # smoke run
-.venv/bin/python -m src.train --data data/data_snappy.parquet           # full run -> submission/
-.venv/bin/python tests/test_smoke.py                              # unit + e2e tests
+conda env create -f environment.yml && conda activate meta-iv
+
+# Step by step (each step checkpoints into work/ and is reused on reruns;
+# step 3, the GA feature selection, only needs to run once):
+python scripts/eda.py                                             # step 1: EDA -> reports/
+python scripts/step2_build_features.py                            # step 2: candidates cache
+python scripts/step3_feature_selection.py                         # step 3: GA selection -> work/feature_selection.json
+python scripts/step4_oof_disagreement.py                          # step 4: OOF + disagreement
+python scripts/step5_ensemble_weights.py                          # step 5: GA weights/offsets
+python scripts/step6_final_package.py                             # step 6: holdout check + package
+
+# …or all at once:  python -m src.pipeline all --data data/data_snappy.parquet
+# …or the monolithic runner:  python -m src.train --data data/data_snappy.parquet [--quick]
+python tests/test_smoke.py                                        # unit + e2e tests
 ```
 
 The trainable package lives in `submission/` (`manifest.json`,

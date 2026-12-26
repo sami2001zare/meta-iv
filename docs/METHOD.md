@@ -124,13 +124,24 @@ freezes mask/weights/offsets. Seeds are fixed and recorded in
 
 ## 5. Ensemble members (`src/models.py`)
 
-| Member | Model | Diversity role |
-|---|---|---|
-| `lgbm_a` | LightGBM multiclass, 650 trees, lr .05, 63 leaves, class_weight=balanced, colsample .8 | main GBDT |
-| `lgbm_b` | LightGBM **multiclassova**, 500 trees, lr .06, 31 leaves, natural priors, colsample .65, α=.1 | different objective/geometry |
-| `random_forest` | RF 120 trees, depth ≤15, min_leaf 10, balanced subsample, ≤100k rows | bagging decorrelation |
-| `logreg` | Multinomial logistic regression (C=.1, balanced) on RobustScaler pipeline | linear boundary |
-| `lda` | LDA with shrinkage on RobustScaler pipeline | second, very different linear rule (cheap) |
+Boosting and bagging are combined deliberately — boosting (GBDTs) for
+bias reduction, bagging (bootstrap aggregating / randomized trees) for
+variance reduction; bagging a booster as well:
+
+| Member | Technique | Configuration | Diversity role |
+|---|---|---|---|
+| `lgbm_a` | boosting | LightGBM multiclass, 650 trees, lr .05, 63 leaves, class_weight=balanced, colsample .8 | main GBDT |
+| `lgbm_b` | boosting | LightGBM **multiclassova**, 500 trees, lr .06, 31 leaves, natural priors, colsample .65, α=.1 | different objective/geometry |
+| `lgbm_bagged` | **bagged boosting** | 5 LightGBMs (220 trees each) on 70% bootstrap samples, averaged | variance-reduced GBDT; decorrelated from a/b |
+| `random_forest` | bagging | RF 120 trees, depth ≤15, min_leaf 10, balanced subsample, ≤100k rows | bagging decorrelation |
+| `extratrees` | bagging (randomization) | ExtraTrees 140 trees, depth ≤15, min_leaf 10, random split thresholds, ≤100k rows | randomized splits decorrelate further than RF |
+| `logreg` | linear | Multinomial logistic regression (C=.1, balanced) on RobustScaler pipeline | linear boundary |
+| `lda` | linear | LDA with shrinkage on RobustScaler pipeline | second, very different linear rule (cheap) |
+
+AdaBoost was considered and left out: its reweighting chase makes it
+sensitive to label noise/outliers in data like ours, and its multiclass
+probabilities are crude; bagged boosting covers the variance-reduction
+goal more robustly.
 
 Probabilities are aligned to LABEL_ORDER [-1, 0, 1] per member before
 combining. Near-zero-weight members are pruned from the package
@@ -201,27 +212,50 @@ Pickle-version hygiene: train with `requirements-training.txt`
 (Python 3.12, same sklearn/lightgbm versions as the package pins) so
 artifacts load on the server without version warnings.
 
-## 9. How to run
+## 9. How to run (step by step, with checkpoints)
+
+Some steps are long (feature-selection GA, OOF fits). The pipeline is
+therefore split into stages, each storing its result under `work/`;
+later stages load those checkpoints instead of recomputing, and a
+stage re-runs only if its inputs changed (fingerprinted). Conda env:
 
 ```bash
 git lfs pull                                    # fetch the 248 MB parquet
-python3.12 -m venv .venv && .venv/bin/pip install -r requirements-training.txt
+conda env create -f environment.yml
+conda activate meta-iv
 
-.venv/bin/python scripts/eda.py                 # EDA -> reports/
-.venv/bin/python -m src.train --data data/data_snappy.parquet --quick   # smoke (~2 min)
-.venv/bin/python -m src.train --data data/data_snappy.parquet           # full run
+python scripts/eda.py                           # step 1: EDA -> reports/
+python scripts/step2_build_features.py          # step 2: builder + candidate cache -> work/
+python scripts/step3_feature_selection.py       # step 3: GA selection -> work/feature_selection.json (run once!)
+python scripts/step4_oof_disagreement.py        # step 4: OOF probs -> work/oof_probs.npz
+python scripts/step5_ensemble_weights.py        # step 5: GA weights/offsets (fast, on cached OOF)
+python scripts/step6_final_package.py           # step 6: holdout check (once) + final fits + package
+
+# …or everything in one go, reusing checkpoints where valid:
+python -m src.pipeline all --data data/data_snappy.parquet
+# …or the original monolithic runner (no checkpoints):
+python -m src.train --data data/data_snappy.parquet
+
 # local replay check (needs CSV; see scripts/parquet_to_csv.py):
-.venv/bin/python ea_sdk/replay.py --package submission --data data/train_benchmark_2.csv
+python ea_sdk/replay.py --package submission --data data/train_benchmark_2.csv
 
 cd submission && zip -r ../my_submission.zip manifest.json model.py artifacts requirements.txt
 ```
 
-Full-run cost on a 2-core/4 GB box is dominated by the feature GA,
-3-fold OOF and five final fits — budget roughly 1–2 hours; use
-`--n-jobs 4`+ on a bigger machine, or trim via `--ga-*` equivalents in
-`src/config.py` (config dataclass) for a first submission. Every run
-writes `reports/{eda,disagreement,train_summary,summary}` so the exact
-configuration, GA histories, weights and holdout result are auditable.
+Notes:
+
+- `--force` recomputes a single stage; changing `--members`, `--quick`,
+  `--seed` or GA sizes changes fingerprints and recomputes what depends
+  on them. Deleting a file under `work/` also forces its stage.
+- The holdout evaluation in step 6 is cached in
+  `work/holdout_eval.json`, so re-running step 6 (e.g. after tweaking
+  only packaging) does not re-evaluate the holdout.
+- Cost on a 2-core/4 GB box is dominated by step 3 (GA), step 4 (OOF)
+  and step 6 (final fits) — budget roughly 1–2 hours total, but each
+  step can be run/inspected separately; use `--n-jobs 4`+ on a bigger
+  machine, `--quick` for smoke runs, and `--members` to trim the
+  ensemble. Every run writes reports under `reports/` and checkpoints
+  under `work/` so the exact configuration is auditable.
 
 ## 10. File map
 
@@ -234,7 +268,9 @@ configuration, GA histories, weights and holdout result are auditable.
 | `src/models.py` | Member factories + probability alignment |
 | `src/disagreement.py` | OOF disagreement report |
 | `src/config.py` | `TrainConfig` dataclass (all knobs) |
-| `src/train.py` | End-to-end CLI pipeline + package writer |
+| `src/train.py` | Monolithic end-to-end CLI pipeline + package writer |
+| `src/pipeline.py` | Step-by-step resumable pipeline (stages + `work/` checkpoints) |
+| `environment.yml` | Conda env (Python 3.12 + pinned pip requirements) |
 | `submission/` | Model package (manifest/model/requirements/artifacts) |
-| `scripts/` | EDA CLI, parquet→CSV for replay |
-| `tests/test_smoke.py` | Unit + synthetic end-to-end tests (incl. replay-style inference) |
+| `scripts/` | Step 1 EDA, steps 2–6 stepwise CLIs, parquet→CSV for replay |
+| `tests/test_smoke.py` | Unit + synthetic end-to-end tests (incl. stepwise pipeline + replay inference) |

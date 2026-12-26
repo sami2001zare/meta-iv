@@ -96,6 +96,7 @@ class Model:
         # class_idx[k] is the payload's probability column corresponding
         # to LABELS[k], or -1 if the member never saw that class.
         # kind "booster": LightGBM Booster (fast, no sklearn wrapper overhead)
+        # kind "boosters": list of LightGBM Boosters (bagged boosting, averaged)
         # kind "forest":  dict of raw tree arrays (manual traversal; sklearn
         #                 RandomForest.predict_proba costs ~24 ms/row due to
         #                 joblib dispatch, manual traversal ~1 ms and exact)
@@ -137,6 +138,15 @@ class Model:
             proba = np.asarray(payload.predict(X), dtype=np.float64)
             if proba.ndim == 1:
                 proba = proba.reshape(1, -1)
+        elif kind == "boosters":
+            # Bagged LightGBMs: average the raw booster probabilities.
+            proba = None
+            for booster in payload:
+                p = np.asarray(booster.predict(X), dtype=np.float64)
+                if p.ndim == 1:
+                    p = p.reshape(1, -1)
+                proba = p if proba is None else proba + p
+            proba = proba / len(payload)
         elif kind == "forest":
             proba = self._forest_probs(payload, X[0].astype(np.float64))
         else:

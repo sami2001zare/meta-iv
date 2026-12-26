@@ -1,0 +1,15 @@
+# Conda environment for training (Python 3.12).
+#   conda env create -f environment.yml
+#   conda activate meta-iv
+# Exact library pins come from requirements-training.txt (pip section)
+# so trained artifacts match the submission package's requirements.txt
+# (same scikit-learn / lightgbm versions the leaderboard server uses).
+name: meta-iv
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+      - -r requirements-training.txt

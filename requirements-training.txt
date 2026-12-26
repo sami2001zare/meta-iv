@@ -1,7 +1,9 @@
-# Training environment (Python 3.12 recommended -- same pins the
-# leaderboard server preinstalls, plus LightGBM and pyarrow for the
-# parquet training file). The submission package carries its own
-# requirements.txt (submission/requirements.txt).
+# Training environment (Python 3.12 -- same pins the leaderboard server
+# preinstalls, plus LightGBM and pyarrow for the parquet training file).
+# Install via Conda:  conda env create -f environment.yml && conda activate meta-iv
+# (environment.yml wraps this file), or with pip into any Python 3.12 venv.
+# The submission package carries its own requirements.txt
+# (submission/requirements.txt).
 numpy==2.5.4
 pandas==2.2.3
 scikit-learn==1.9.1
