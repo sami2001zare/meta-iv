@@ -48,7 +48,7 @@ if str(ROOT) not in sys.path:
 
 from ea_sdk.metrics import evaluate as sdk_evaluate  # noqa: E402
 from src.calibration import fit_temperatures, temper_member_probs, temper_probs  # noqa: E402
-from src.combiner import apply_combiner, choose_combiner, equal_voting_spec, evaluate_combiners, expanded_weights, fit_combiner, regime_groups  # noqa: E402
+from src.combiner import apply_combiner, choose_combiner, equal_voting_spec, evaluate_combiners, expanded_weights, fit_combiner, regime_groups, with_tuned_offsets  # noqa: E402
 from src.config import TrainConfig  # noqa: E402
 from src.disagreement import disagreement_report, format_markdown  # noqa: E402
 from src.eda import write_eda  # noqa: E402
@@ -193,8 +193,8 @@ def convert_member(name, est):
     if name in ("lgbm_a", "lgbm_b", "lgbm_goss", "lgbm_dart"):
         # Booster columns follow sorted-class order == est.classes_ order.
         return (name, "booster", est.booster_, member_class_idx(est))
-    if name == "lgbm_bagged":
-        # BaggingClassifier of LGBMs -> average of raw boosters at inference.
+    if name in ("lgbm_bagged", "lgbm_ms"):
+        # Averaged LightGBMs (bagged or multi-seed) -> average raw boosters.
         boosters = [e.booster_ for e in est.estimators_]
         return (name, "boosters", boosters, member_class_idx(est))
     if name == "xgboost":
@@ -694,14 +694,18 @@ def main():
             chosen, plist_oof, y_tr_fit, list(cfg.members), seed=cfg.seed,
             n_jobs=cfg.n_jobs, ga_pop=cfg.ga_weight_pop,
             ga_gens=cfg.ga_weight_gens, refine=True)
+        combiner_spec, offset_info = with_tuned_offsets(
+            combiner_spec, plist_oof, y_tr_fit)
+        log(f"Class-offset tuning on OOF: {offset_info['score_before']:.4f} "
+            f"-> {offset_info['score_after']:.4f}")
         weights = expanded_weights(combiner_spec, cfg.members)
-        offsets = (np.asarray(combiner_spec["offsets"], dtype=np.float64)
-                   if combiner_spec["kind"] in ("ga_voting", "grouped_voting")
-                   else np.zeros(3))
+        offsets = np.asarray(combiner_spec.get("offsets", [0.0, 0.0, 0.0]),
+                             dtype=np.float64)
         summary["combiner"] = {
             "kind": combiner_spec["kind"], "evaluation": evals,
             "expanded_weights": {k: float(w) for k, w in zip(cfg.members, weights)},
             "offsets": [float(x) for x in offsets],
+            "offset_tuning": offset_info,
         }
         if combiner_spec["kind"] == "ga_voting":
             summary["ga_weights"] = summary["combiner"]

@@ -185,7 +185,7 @@ def test_boosting_bagging_members_parity():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     m = mod.Model.__new__(mod.Model)
-    for name in ("lgbm_bagged", "extratrees"):
+    for name in ("lgbm_bagged", "lgbm_ms", "extratrees"):
         est = make_member(name, seed=3, n_jobs=2, level="fast")
         est.fit(Z, y)
         ref = predict_proba_aligned(est, Z[:100])
@@ -386,6 +386,7 @@ def test_combiner_framework_and_package_parity():
     warnings.filterwarnings("ignore")
     from src.combiner import (
         apply_combiner, evaluate_combiners, expanded_weights, fit_combiner,
+        with_tuned_offsets,
     )
     from src.models import make_member, predict_proba_aligned
     from src.train import build_bundle
@@ -408,7 +409,7 @@ def test_combiner_framework_and_package_parity():
 
     evals = evaluate_combiners(probs_list, y, members, seed=3, n_jobs=2,
                                 ga_pop=8, ga_gens=6)
-    for cand in ("equal_voting", "ga_voting", "grouped_voting",
+    for cand in ("equal_voting", "ga_voting", "greedy_voting", "grouped_voting",
                  "stacking_lr", "stacking_lgbm"):
         assert cand in evals and 0.0 <= evals[cand]["cv_score"] <= 1.0
 
@@ -419,12 +420,15 @@ def test_combiner_framework_and_package_parity():
 
     import joblib as _joblib
     import shutil as _shutil
-    for kind in ("ga_voting", "grouped_voting", "stacking_lr", "stacking_lgbm"):
+    for kind in ("ga_voting", "greedy_voting", "grouped_voting",
+                 "stacking_lr", "stacking_lgbm"):
         spec = fit_combiner(kind, probs_list, y, members, seed=3, n_jobs=2,
                             ga_pop=10, ga_gens=8, refine=False)
+        # Final-fit path tunes offsets for every kind (stacking too);
+        # parity must hold with those offsets attached.
+        spec, _off_info = with_tuned_offsets(spec, probs_list, y)
         w_exp = expanded_weights(spec, members)
-        offs = (np.asarray(spec["offsets"]) if kind in ("ga_voting", "grouped_voting")
-                else np.zeros(3))
+        offs = np.asarray(spec.get("offsets", [0.0, 0.0, 0.0]), dtype=np.float64)
         # Reference labels from the training-side combiner.
         ref_probs, ref_offs = apply_combiner(spec, [p[:50] for p in probs_list])
         from src.scoring_fast import predict_codes_from_probs as _pcp
@@ -482,9 +486,52 @@ def test_regime_grouped_combiner_selection():
         probs.append(e / e.sum(axis=1, keepdims=True))
     evals = evaluate_combiners(probs, y, ["lgbm_a", "logreg"], seed=3,
                                n_jobs=2, ga_pop=8, ga_gens=6, groups=g1)
-    assert set(evals) == {"equal_voting", "ga_voting", "grouped_voting",
-                          "stacking_lr", "stacking_lgbm"}
+    assert set(evals) == {"equal_voting", "ga_voting", "greedy_voting",
+                          "grouped_voting", "stacking_lr", "stacking_lgbm"}
     assert all(0.0 <= v["cv_score"] <= 1.0 for v in evals.values())
+
+
+def test_greedy_combiner_and_offset_tuning():
+    """Caruana greedy selection + universal log-bias (offset) tuning."""
+    from src.combiner import apply_combiner, fit_combiner, with_tuned_offsets
+    from src.scoring_fast import fast_score_codes, predict_codes_from_probs, to_codes
+
+    rng = np.random.default_rng(5)
+    n = 4000
+    y = rng.choice([-1, 0, 1], size=n, p=[0.25, 0.5, 0.25])
+    yc = to_codes(y)
+
+    def _probs(skill, bias_last=0.0):
+        lg = rng.normal(0, 1, size=(n, 3))
+        lg[np.arange(n), yc] += skill
+        lg[:, 2] += bias_last
+        e = np.exp(lg - lg.max(axis=1, keepdims=True))
+        return e / e.sum(axis=1, keepdims=True)
+
+    p_good = _probs(2.2)
+    p_biased = _probs(1.8, bias_last=-1.2)  # systematically misses class +1
+    p_junk = rng.dirichlet([1.0, 1.0, 1.0], size=n)
+    members = ["lgbm_a", "logreg", "random_forest"]
+    plist = [p_good, p_biased, p_junk]
+
+    spec = fit_combiner("greedy_voting", plist, y, members, seed=1)
+    w = np.asarray(spec["weights"])
+    assert w[2] <= 0.1001     # junk member (almost) never selected
+    assert w[0] > w[2]        # the strong member dominates the junk one
+    probs, offs = apply_combiner(spec, plist)
+    s_greedy = fast_score_codes(yc, predict_codes_from_probs(probs, offs))["score"]
+    s_equal = fast_score_codes(yc, predict_codes_from_probs(np.mean(plist, axis=0)))["score"]
+    assert s_greedy >= s_equal - 0.02
+
+    # Offset tuning must recover most of the biased member's lost score.
+    spec_b = fit_combiner("greedy_voting", [p_biased, p_junk], y,
+                          ["lgbm_a", "random_forest"], seed=1)
+    tuned, info = with_tuned_offsets(spec_b, [p_biased, p_junk], y)
+    assert info["score_after"] >= info["score_before"] - 1e-9
+    assert info["score_after"] > info["score_before"] + 0.01
+    probs2, offs2 = apply_combiner(tuned, [p_biased, p_junk])
+    s2 = fast_score_codes(yc, predict_codes_from_probs(probs2, offs2))["score"]
+    assert abs(s2 - info["score_after"]) < 1e-9
 
 
 def test_naming_zip_registry_and_preset():
@@ -701,6 +748,7 @@ ALL = [
     test_pair_screening_planted_interaction,
     test_combiner_framework_and_package_parity,
     test_regime_grouped_combiner_selection,
+    test_greedy_combiner_and_offset_tuning,
     test_naming_zip_registry_and_preset,
     test_submission_size_cap_prunes_and_guards_zip,
     test_stepwise_pipeline_checkpoint_reuse,

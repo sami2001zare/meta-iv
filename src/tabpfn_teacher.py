@@ -118,6 +118,16 @@ class TabPFNDistilledClassifier:
         rng = np.random.default_rng(self.seed)
 
         ctx_idx = _stratified_take(rng, codes, self.max_context_rows)
+        # Current TabPFN releases cap CPU context at ~5,000 rows; keep
+        # the teacher feasible on CPU-only training machines (a GPU,
+        # when present, is unaffected and may use the full context).
+        try:
+            import torch
+            _on_gpu = bool(torch.cuda.is_available())
+        except Exception:
+            _on_gpu = False
+        if not _on_gpu and len(ctx_idx) > 5000:
+            ctx_idx = _stratified_take(rng, codes, 5000, pool=ctx_idx)
         self.teacher_ = self._new_teacher()
         self.teacher_.fit(X[ctx_idx], codes[ctx_idx])
 

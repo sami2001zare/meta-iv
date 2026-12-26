@@ -51,7 +51,7 @@ from ea_sdk.metrics import evaluate as sdk_evaluate  # noqa: E402
 from src.calibration import fit_temperatures, temper_member_probs, temper_probs  # noqa: E402
 from src.combiner import (  # noqa: E402
     apply_combiner, choose_combiner, equal_voting_spec, evaluate_combiners,
-    expanded_weights, fit_combiner, regime_groups,
+    expanded_weights, fit_combiner, regime_groups, with_tuned_offsets,
 )
 from src.config import TrainConfig  # noqa: E402
 from src.disagreement import disagreement_report, format_markdown  # noqa: E402
@@ -481,7 +481,7 @@ def stage_weights(args) -> dict:
     members = om["members"]
     w_fp = _hash_obj({"oof": om["fingerprint"], "skip": cfg.skip_ga_weights,
                       "pop": cfg.ga_weight_pop, "gens": cfg.ga_weight_gens,
-                      "combiner": cfg.combiner, "combiner_cv": "regime-grouped-v1",
+                      "combiner": cfg.combiner, "combiner_cv": "regime-grouped-v2-greedy-offsets",
                       "quick": cfg.quick, "seed": cfg.seed})
     w_path = work / "ensemble_weights.json"
     if not args.force and w_path.exists() and (work / "combiner.joblib").exists():
@@ -504,6 +504,7 @@ def stage_weights(args) -> dict:
         weights = expanded_weights(combiner_spec, members)
         offsets = np.zeros(3)
         evals = {}
+        offset_info = {}
         method = "equal weights (--no-ga-weights)"
     else:
         log(f"Evaluating combiners by regime-grouped meta-CV on OOF (mode={cfg.combiner}) ...")
@@ -526,16 +527,18 @@ def stage_weights(args) -> dict:
         combiner_spec = fit_combiner(
             chosen, plist, y, members, seed=cfg.seed, n_jobs=cfg.n_jobs,
             ga_pop=cfg.ga_weight_pop, ga_gens=cfg.ga_weight_gens, refine=True)
+        combiner_spec, offset_info = with_tuned_offsets(combiner_spec, plist, y)
+        log(f"Class-offset tuning on OOF: {offset_info['score_before']:.4f} "
+            f"-> {offset_info['score_after']:.4f}")
         weights = expanded_weights(combiner_spec, members)
-        offsets = (np.asarray(combiner_spec["offsets"], dtype=np.float64)
-                   if combiner_spec["kind"] in ("ga_voting", "grouped_voting")
-                   else np.zeros(3))
+        offsets = np.asarray(combiner_spec.get("offsets", [0.0, 0.0, 0.0]),
+                             dtype=np.float64)
         method = f"combiner={combiner_spec['kind']} (mode={cfg.combiner})"
     joblib.dump({"spec": combiner_spec, "fingerprint": w_fp},
                 work / "combiner.joblib", compress=3)
     payload = {"fingerprint": w_fp, "members": members, "method": method,
                "combiner_kind": combiner_spec["kind"],
-               "combiner_evaluation": evals,
+               "combiner_evaluation": evals, "offset_tuning": offset_info,
                "weights": {k: float(x) for k, x in zip(members, weights)},
                "temperatures": temps_payload,
                "offsets": [float(x) for x in offsets]}

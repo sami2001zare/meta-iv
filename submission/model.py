@@ -270,6 +270,14 @@ class Model:
         """Mirror of src/combiner.apply_combiner for grouped/stacking."""
         plist = [probs_by_name[m] for m in combiner["members"]]
         kind = combiner["kind"]
+        if kind in ("ga_voting", "greedy_voting"):
+            w = np.asarray(combiner["weights"], dtype=np.float64)
+            w = w / w.sum()
+            probs = np.zeros_like(plist[0])
+            for wi, pi in zip(w, plist):
+                probs += wi * pi
+            return probs, np.asarray(combiner.get("offsets", [0.0, 0.0, 0.0]),
+                                     dtype=np.float64)
         if kind == "grouped_voting":
             fam_probs = [np.mean([plist[i] for i in idx], axis=0)
                          for idx in combiner["families"]]
@@ -285,12 +293,16 @@ class Model:
             logits = Xs @ np.asarray(combiner["coef"]).T + np.asarray(combiner["intercept"])
             logits = logits - logits.max(axis=1, keepdims=True)
             e = np.exp(logits)
+            offs = combiner.get("offsets")
             return self._reorder_cols(e / e.sum(axis=1, keepdims=True),
-                                      combiner["class_idx"]), None
+                                      combiner["class_idx"]), (
+                None if offs is None else np.asarray(offs, dtype=np.float64))
         if kind == "stacking_lgbm":
             X = np.concatenate(plist, axis=1)
             proba = np.asarray(combiner["booster"].predict(X), dtype=np.float64)
-            return self._reorder_cols(proba, combiner["class_idx"]), None
+            offs = combiner.get("offsets")
+            return self._reorder_cols(proba, combiner["class_idx"]), (
+                None if offs is None else np.asarray(offs, dtype=np.float64))
         # ga_voting handled by the legacy weighted path in update()
         raise ValueError(f"Unsupported combiner kind in package: {kind}")
 

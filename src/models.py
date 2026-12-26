@@ -7,6 +7,11 @@ Boosting members (gradient boosting -- bias reduction):
   lgbm_bagged   Bagging (bootstrap aggregating) of 5 smaller LightGBMs:
                 variance reduction on top of boosting -- the classic
                 "bagged boosting" combination.
+  lgbm_ms       Multi-seed lgbm_a: 3 full-size LightGBMs fitted with
+                different seeds on all rows, probabilities averaged
+                (seed averaging -- the standard variance-reduction
+                step in winning tabular solutions; lgbm_a row/col
+                subsampling makes the seeds genuinely different).
   xgboost       XGBoost hist, depth-wise growth, reg_lambda/alpha --
                 a second GBDT implementation with different split
                 finding and regularization than LightGBM.
@@ -67,7 +72,7 @@ from sklearn.tree import DecisionTreeClassifier
 
 LABELS = [-1, 0, 1]
 # Default ensemble (see module docstring for opt-in members).
-MEMBER_NAMES = ["lgbm_a", "lgbm_b", "lgbm_bagged", "xgboost", "histgb", "dlp",
+MEMBER_NAMES = ["lgbm_a", "lgbm_b", "lgbm_bagged", "lgbm_ms", "xgboost", "histgb", "dlp",
                 "random_forest", "extratrees", "logreg", "lda", "centroid_knn"]
 OPTIONAL_MEMBERS = ["lgbm_goss", "lgbm_dart", "adaboost", "mlp", "gnb", "catboost",
                     "tabpfn"]
@@ -143,6 +148,53 @@ def make_lgbm_bagged(seed=42, n_jobs=2, level="full"):
         estimator=base, n_estimators=n_bags, max_samples=0.7,
         bootstrap=True, random_state=seed + 404, n_jobs=n_jobs,
     )
+
+
+class SeedAveragedClassifier:
+    """Same learner fitted with several seeds; probabilities averaged.
+
+    Seed averaging is the most consistently cited variance-reduction
+    trick in winning tabular solutions (top solutions average 5-20
+    seeds per GBDT).  It only helps when the learner is stochastic --
+    lgbm_a is (row subsample 0.85 + colsample 0.8 per tree), so each
+    seed yields a genuinely different booster.  Distinct from
+    lgbm_bagged: full-size models trained on all rows, no bootstrap,
+    so lower bias than the smaller bagged models.
+    """
+
+    def __init__(self, factory, seeds, **kwargs):
+        self.factory = factory
+        self.seeds = tuple(int(s) for s in seeds)
+        self.kwargs = dict(kwargs)
+
+    def fit(self, X, y):
+        self.classes_ = np.unique(np.asarray(y))
+        self.estimators_ = []
+        for s in self.seeds:
+            est = self.factory(s, **self.kwargs)
+            est.fit(X, y)
+            self.estimators_.append(est)
+        return self
+
+    def predict_proba(self, X):
+        X = np.asarray(X)
+        out = np.zeros((len(X), len(self.classes_)), dtype=np.float64)
+        for est in self.estimators_:
+            p = np.asarray(est.predict_proba(X), dtype=np.float64)
+            for j, c in enumerate(np.asarray(est.classes_)):
+                hit = np.where(self.classes_ == c)[0]
+                if len(hit):
+                    out[:, int(hit[0])] += p[:, j]
+        return out / len(self.estimators_)
+
+
+def make_lgbm_ms(seed=42, n_jobs=2, level="full"):
+    """Multi-seed lgbm_a: 3 full-size LightGBMs (2 at fast level)
+    fitted with different seeds on all rows, probabilities averaged."""
+    n_seeds = 2 if level == "fast" else 3
+    seeds = [seed + 1111 * i for i in range(n_seeds)]
+    return SeedAveragedClassifier(make_lgbm_a, seeds,
+                                  n_jobs=n_jobs, level=level)
 
 
 def make_extratrees(seed=42, n_jobs=2, level="full"):
@@ -463,6 +515,7 @@ BUILDERS = {
     "lgbm_a": make_lgbm_a,
     "lgbm_b": make_lgbm_b,
     "lgbm_bagged": make_lgbm_bagged,
+    "lgbm_ms": make_lgbm_ms,
     "lgbm_goss": make_lgbm_goss,
     "lgbm_dart": make_lgbm_dart,
     "xgboost": make_xgboost,

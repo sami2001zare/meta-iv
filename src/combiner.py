@@ -18,6 +18,18 @@ Taxonomy (see docs/METHOD.md §5b for the full discussion):
     trained on out-of-fold member probabilities learns the
     combination itself, including per-class patterns voting cannot
     express.
+  - Greedy ensemble selection (Caruana et al.): forward selection
+    with replacement over OOF rows, adding whichever model most
+    improves the running average's score; counts become weights.
+    The classic Kaggle blending recipe -- simple, and constrained to
+    sparse integer weights (less prone to CV overfitting than free
+    GA weights or a stacker).
+
+Whichever combiner wins, the *final* fit additionally gets class
+offsets tuned directly on the official metric (additive log-prob
+shifts, coordinate search on OOF) -- the "log-bias correction" step
+top Kaggle solutions use to fix argmax calibration; see
+``with_tuned_offsets``.
 
 Which wins is an empirical question, so `evaluate_combiners` scores
 every candidate with 5-fold CV *over the OOF rows* (base predictions
@@ -39,7 +51,7 @@ from .ga import optimize_ensemble_weights
 from .scoring_fast import LABELS, fast_score_codes, predict_codes_from_probs, to_codes
 
 FAMILIES = {
-    "boosting": ["lgbm_a", "lgbm_b", "lgbm_bagged", "lgbm_goss", "lgbm_dart",
+    "boosting": ["lgbm_a", "lgbm_b", "lgbm_bagged", "lgbm_ms", "lgbm_goss", "lgbm_dart",
                  "xgboost", "histgb", "adaboost", "catboost"],
     "bagging": ["random_forest", "extratrees"],
     "linear": ["logreg", "lda", "gnb"],
@@ -47,7 +59,8 @@ FAMILIES = {
     "neighbourhood": ["centroid_knn"],
     "distilled": ["tabpfn"],
 }
-COMBINER_KINDS = ["ga_voting", "grouped_voting", "stacking_lr", "stacking_lgbm"]
+COMBINER_KINDS = ["ga_voting", "greedy_voting", "grouped_voting",
+                  "stacking_lr", "stacking_lgbm"]
 
 
 # ----------------------------------------------------------------------
@@ -120,6 +133,11 @@ def fit_combiner(kind, member_probs_list, y_labels, members, *, seed=42,
         return {"kind": kind, "members": list(members),
                 "weights": [float(x) for x in opt["weights"]],
                 "offsets": [float(x) for x in opt["offsets"]]}
+    if kind == "greedy_voting":
+        w = _greedy_weights(member_probs_list, y_code, seed=seed)
+        return {"kind": kind, "members": list(members),
+                "weights": [float(x) for x in w],
+                "offsets": [0.0, 0.0, 0.0]}
     if kind == "grouped_voting":
         groups = family_groups(members)
         fam_probs = _family_probs(member_probs_list, groups)
@@ -162,10 +180,16 @@ def equal_voting_spec(members):
             "weights": [1.0 / n] * n, "offsets": [0.0, 0.0, 0.0]}
 
 
+def _spec_offsets(spec):
+    """Spec offsets as an array, or None if the spec carries none."""
+    offs = spec.get("offsets") if isinstance(spec, dict) else None
+    return None if offs is None else np.asarray(offs, dtype=np.float64)
+
+
 def apply_combiner(spec, member_probs_list):
     """Return (probs (n,3) in LABELS order, offsets or None)."""
     kind = spec["kind"]
-    if kind == "ga_voting":
+    if kind in ("ga_voting", "greedy_voting"):
         w = np.asarray(spec["weights"], dtype=np.float64)
         w = w / w.sum()
         probs = np.zeros_like(np.asarray(member_probs_list[0], dtype=np.float64))
@@ -186,11 +210,11 @@ def apply_combiner(spec, member_probs_list):
         X = meta_features(member_probs_list, mode=spec.get("feature", "logprob"))
         Xs = (X - np.asarray(spec["scaler_center"])) / np.asarray(spec["scaler_scale"])
         logits = Xs @ np.asarray(spec["coef"]).T + np.asarray(spec["intercept"])
-        return _reorder(_softmax(logits), spec["class_idx"]), None
+        return _reorder(_softmax(logits), spec["class_idx"]), _spec_offsets(spec)
     if kind == "stacking_lgbm":
         X = meta_features(member_probs_list, mode=spec.get("feature", "prob"))
         proba = np.asarray(spec["booster"].predict(X), dtype=np.float64)
-        return _reorder(proba, spec["class_idx"]), None
+        return _reorder(proba, spec["class_idx"]), _spec_offsets(spec)
     raise ValueError(f"Unknown combiner kind: {kind}")
 
 
@@ -201,7 +225,7 @@ def expanded_weights(spec, members):
     weights as a placeholder (pruning is disabled for stacking).
     """
     kind = spec["kind"]
-    if kind == "ga_voting":
+    if kind in ("ga_voting", "greedy_voting"):
         return np.asarray(spec["weights"], dtype=np.float64)
     if kind == "grouped_voting":
         out = np.zeros(len(members))
@@ -210,6 +234,115 @@ def expanded_weights(spec, members):
                 out[i] = wi / len(idx)
         return out
     return np.full(len(members), 1.0 / len(members))
+
+
+def _greedy_weights(member_probs_list, y_code, *, seed=42, max_rows=150_000):
+    """Caruana forward selection with replacement on OOF rows.
+
+    Repeatedly adds the member whose inclusion most improves the
+    official score of the running equal-weight average, stopping
+    when no addition improves it by more than 1e-5.  Selection
+    counts become the voting weights (a zero count excludes a member
+    entirely).  Deterministic; rows are subsampled (seeded) above
+    ``max_rows`` so the search stays cheap on very large OOF tables.
+    """
+    P = [np.asarray(p, dtype=np.float64) for p in member_probs_list]
+    codes = np.asarray(y_code)
+    n, m = len(codes), len(P)
+    if m == 1 or n == 0:
+        return np.ones(m) / m
+    if n > max_rows:
+        idx = np.random.default_rng(seed + 777).choice(
+            n, size=max_rows, replace=False)
+        idx.sort()
+        P = [p[idx] for p in P]
+        codes = codes[idx]
+    stack = np.stack(P)
+    counts = np.zeros(m, dtype=np.float64)
+    cur = np.zeros_like(stack[0])
+    total = 0
+    best_score = -np.inf
+    max_total = int(min(30, max(10, 3 * m)))
+    for _ in range(max_total):
+        best_j, cand_score = -1, -np.inf
+        for j in range(m):
+            cand = (stack[j] if total == 0
+                    else (cur * total + stack[j]) / (total + 1))
+            s = fast_score_codes(codes, predict_codes_from_probs(cand))["score"]
+            if s > cand_score:
+                cand_score, best_j = float(s), j
+        if total and cand_score <= best_score + 1e-5:
+            break
+        cur = (stack[best_j] if total == 0
+               else (cur * total + stack[best_j]) / (total + 1))
+        counts[best_j] += 1.0
+        total += 1
+        best_score = cand_score
+    return counts / counts.sum()
+
+
+def tune_offsets(probs, y_code, init=None):
+    """Tune additive log-prob class offsets directly on the official metric.
+
+    Coordinate search (coarse grid, then fine) over the three offsets
+    of ``predict_codes_from_probs``.  Only 2 effective parameters on
+    very large OOF tables, so the optimism is negligible; the search
+    never worsens the starting offsets because zero deltas are in
+    both grids.  Returns ``(offsets, score)``.
+    """
+    probs = np.asarray(probs, dtype=np.float64)
+    codes = np.asarray(y_code)
+    offs = (np.zeros(3, dtype=np.float64) if init is None
+            else np.asarray(init, dtype=np.float64).copy())
+
+    def _score(o):
+        return float(fast_score_codes(
+            codes, predict_codes_from_probs(probs, o))["score"])
+
+    best = _score(offs)
+    for deltas in (np.linspace(-0.4, 0.4, 17), np.linspace(-0.06, 0.06, 13)):
+        for _pass in range(6):
+            improved = False
+            for c in range(3):
+                bd, bs = 0.0, best
+                for d in deltas:
+                    if d == 0.0:
+                        continue
+                    trial = offs.copy()
+                    trial[c] += float(d)
+                    s = _score(trial)
+                    if s > bs + 1e-9:
+                        bs, bd = s, float(d)
+                if bd != 0.0:
+                    offs[c] += bd
+                    best = bs
+                    improved = True
+            if not improved:
+                break
+    return offs, best
+
+
+def with_tuned_offsets(spec, member_probs_list, y_labels):
+    """Attach metric-optimal class offsets to any combiner spec.
+
+    Softmax/log-prob calibration drift (e.g. from class imbalance or
+    temperature scaling) shows up as systematically wrong argmax
+    margins; a post-hoc log-bias correction fit on OOF predictions
+    fixes exactly that.  Works for every combiner kind, stacking
+    included (their specs previously carried no offsets).  Returns
+    ``(new_spec, info)`` with before/after OOF scores.
+    """
+    probs, _ = apply_combiner(spec, member_probs_list)
+    y_code = to_codes(y_labels)
+    init = _spec_offsets(spec)
+    before = float(fast_score_codes(
+        y_code, predict_codes_from_probs(probs, init))["score"])
+    offs, after = tune_offsets(probs, y_code, init=init)
+    out = dict(spec)
+    out["offsets"] = [float(x) for x in offs]
+    info = {"score_before": before, "score_after": float(after),
+            "offsets": [float(x) for x in offs]}
+    return out, info
 
 
 def _score_spec(spec, member_probs_list, y_code):
@@ -274,8 +407,8 @@ def choose_combiner(evals, *, epsilon=0.002):
     if not evals:
         return "ga_voting"
     best = max(v["cv_score"] for v in evals.values())
-    for cand in ("grouped_voting", "ga_voting", "stacking_lr",
-                 "stacking_lgbm", "equal_voting"):
+    for cand in ("grouped_voting", "ga_voting", "greedy_voting",
+                 "stacking_lr", "stacking_lgbm", "equal_voting"):
         if cand in evals and evals[cand]["cv_score"] >= best - float(epsilon):
             return "ga_voting" if cand == "equal_voting" else cand
     chosen = max(evals, key=lambda k: evals[k]["cv_score"])

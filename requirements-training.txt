@@ -19,3 +19,9 @@ pyarrow==18.1.0
 xgboost==3.0.5
 catboost==1.2.8
 jsonschema==4.26.0
+# Optional, training-only: TabPFN offline teacher for the distilled
+# `tabpfn` member (only its HistGB student ships).  Pulls torch
+# (large download -- on CPU-only machines install the CPU torch
+# wheel first to save disk).  Deliberately NOT in
+# submission/requirements.txt: the teacher/runtime never ship.
+tabpfn==10.5.0

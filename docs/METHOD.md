@@ -146,6 +146,7 @@ with `--members` (e.g. `--members lgbm_a,xgboost,adaboost,mlp`):
 | `lgbm_a` | boosting | ✔ | LightGBM multiclass, 650 trees, lr .05, 63 leaves, balanced, colsample .8 |
 | `lgbm_b` | boosting | ✔ | LightGBM **multiclassova**, 500 trees, lr .06, 31 leaves, natural priors, colsample .65, α=.1 |
 | `lgbm_bagged` | **bagged boosting** | ✔ | 5 LightGBMs (220 trees) on 70% bootstrap samples, averaged |
+| `lgbm_ms` | **multi-seed boosting** | ✔ | 3 full-size `lgbm_a` seeds (all rows) with probabilities averaged — seed averaging, the standard variance-reduction step in winning tabular solutions |
 | `xgboost` | boosting | ✔ | XGBoost hist, 500 trees, depth 7, lr .05, λ=2 α=.05, balanced sample weights (labels internally encoded 0..K-1) |
 | `histgb` | boosting | ✔ | sklearn HistGradientBoosting, 350 iters, lr .06, 31 leaves, L2=1, balanced — no extra dependency |
 | `dlp` | deep learning | ✔ | Deep MLP (256→128) trained in pure numpy (`src/dl.py`): dropout, AdamW, cosine LR, label smoothing, internal early stopping. Exported to the package as numpy weights — server needs no DL framework (torch-sized installs avoided) |
@@ -159,7 +160,7 @@ with `--members` (e.g. `--members lgbm_a,xgboost,adaboost,mlp`):
 | `gnb` | generative | opt-in | Gaussian naive Bayes (near-zero cost) |
 | `mlp` | neural net | opt-in | MLP (128,) on RobustScaler pipeline, row subsample |
 | `centroid_knn` | neighbourhood | ✔ | Robust-scaled prototype kNN (≤4000 prototypes, k=25, Laplace-smoothed class fractions) — Kaggle-style neighbourhood signal fitted inside each fold; prototypes stored in the package |
-| `tabpfn` | distilled foundation | opt-in | TabPFN teacher (in-context, training-machine only) distilled into a deployable multi-output HistGB student trained on teacher probs for non-context rows; only the student ships (`src/tabpfn_teacher.py`) — the teacher/torch runtime never enter the package |
+| `tabpfn` | distilled foundation | opt-in | TabPFN teacher (in-context, training-machine only) distilled into a deployable multi-output HistGB student trained on teacher probs for non-context rows; only the student ships (`src/tabpfn_teacher.py`) — the teacher/torch runtime never enter the package (install: `tabpfn==10.5.0` pinned in `environment.yml`/`requirements-training.txt`, training-only) |
 
 CatBoost was considered and omitted: it mainly shines on categorical
 features (we have none) and adds a heavy install for the 30-minute
@@ -189,7 +190,8 @@ families; the combiner question is how to merge their outputs:
 
 Which is best *for this problem* is decided empirically per run:
 `evaluate_combiners` refits every candidate (flat GA voting, grouped
-voting, stacking-LR, stacking-GBDT) on 4/5 of the OOF rows and scores
+voting, greedy ensemble selection, stacking-LR, stacking-GBDT) on 4/5
+of the OOF rows and scores
 it on the held-out fifth (5-fold meta-CV), and `--combiner auto`
 (default) picks the winner; the winner is then refit on all OOF rows.
 Because the training rows are shuffled while the hidden test is a
@@ -199,6 +201,12 @@ best fits the *training* regime; so the folds are **regime-grouped**
 features, `StratifiedGroupKFold`), scoring combination rules on
 unseen regions of the feature space, and `choose_combiner` prefers
 the robust grouped/GA voting when a stacker leads by less than 0.002.
+Whatever wins, its final fit then gets **class offsets tuned directly
+on the official metric** over the OOF rows (coordinate search over
+additive log-prob shifts, `with_tuned_offsets`) — the log-bias
+correction step top Kaggle solutions apply after stacking; at 2
+effective parameters on ~250k rows its optimism is negligible, and
+the package applies offsets for every combiner kind.
 Stacking usually has the edge when members are diverse and OOF data
 is plentiful (ours is ~250k rows for a 30-feature meta-problem), but
 it can also learn combination rules that shift with the test period;

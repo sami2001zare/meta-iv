@@ -115,3 +115,40 @@ they are inapplicable regardless of model quality.
   https://www.kaggle.com/c/playground-series-s5e6/discussion/587393 ,
   https://www.kaggle.com/c/playground-series-s5e8/writeups/4th-place-solution
 - RAPIDS cuDF feature engineering: https://developer.nvidia.com/blog/grandmaster-pro-tip-winning-first-place-in-kaggle-competition-with-feature-engineering-using-nvidia-cudf-pandas/
+
+## Addendum (2026-12-26): the proven tabular recipe, adapted
+
+The standard winning-tabular playbook — seed-averaged GBDTs, greedy
+forward-selection blending, and post-hoc log-bias tuning on the
+metric — mapped onto this project's constraints (details in
+METHOD.md §5b and the member table):
+
+- **Seed averaging** — new default member `lgbm_ms`: 3 full-size
+  `lgbm_a`s (seeds differ via row/col subsampling) on all rows,
+  probabilities averaged; ships as the averaged raw boosters the
+  package already supported for `lgbm_bagged`.
+- **Greedy ensemble selection** — new combiner candidate
+  `greedy_voting` (Caruana et al.): forward selection with
+  replacement on OOF rows against the official score; counts become
+  sparse integer weights, evaluated under the same regime-grouped
+  meta-CV as every other combiner.
+- **Log-bias (offset) tuning** — `with_tuned_offsets`: after the
+  final combiner fit of *any* kind (stacking included), additive
+  log-prob class offsets are coordinate-searched on OOF against
+  the official metric and shipped in the spec.
+
+Still rejected, for the reasons above: pseudo-labeling and
+adversarial validation (no test features exist at training time),
+target-encoding lattices (no categorical columns; leakage-prone
+variants unvalidated here), and shipping any foundation-model
+runtime (TabPFN stays an offline teacher only).
+
+Recipe sources (winning-solution write-ups): 20-seed averaging and
+forward-selection final blending in
+https://www.kaggle.com/competitions/30-days-of-ml/writeups/kaggle-swags-1st-place-solution
+and
+https://www.kaggle.com/competitions/playground-series-s6e2/writeups/1st-place-solution-diversity-selection-and-t
+; log-bias correction as the largest single post-stack gain in
+https://www.kaggle.com/competitions/playground-series-s6e4/writeups/12th-place-solution-stacked-ensemble-with-ordered
+; Caruana-style greedy ensembling described in
+https://gdmarmerola.github.io/my-first-kaggle-competition/ .
