@@ -50,6 +50,7 @@ from ea_sdk.metrics import evaluate as sdk_evaluate  # noqa: E402
 from src.calibration import fit_temperatures, temper_member_probs, temper_probs  # noqa: E402
 from src.combiner import apply_combiner, choose_combiner, equal_voting_spec, evaluate_combiners, expanded_weights, fit_combiner, regime_groups, with_tuned_offsets  # noqa: E402
 from src.config import TrainConfig  # noqa: E402
+from src.shift import compute_shift_weights  # noqa: E402
 from src.disagreement import disagreement_report, format_markdown  # noqa: E402
 from src.eda import write_eda  # noqa: E402
 from src.features import RowFeatureBuilder  # noqa: E402
@@ -111,12 +112,35 @@ def load_data(path: Path) -> pd.DataFrame:
     return df
 
 
-def fit_member(name, X, y, cfg: TrainConfig, seed_offset=0):
+def _fit_weighted(est, X, y, sample_weight=None):
+    """Fit with optional per-row weights (shift weighting, src/shift.py).
+
+    Pipelines need ``<last-step>__sample_weight`` routing; members that
+    do not accept weights at all (distilled-teacher students, LDA)
+    fall back to a plain fit.
+    """
+    if sample_weight is None:
+        est.fit(X, y)
+        return est
+    try:
+        from sklearn.pipeline import Pipeline
+        if isinstance(est, Pipeline):
+            step = est.steps[-1][0]
+            est.fit(X, y, **{f"{step}__sample_weight": sample_weight})
+        else:
+            est.fit(X, y, sample_weight=sample_weight)
+    except (TypeError, ValueError):
+        est.fit(X, y)
+    return est
+
+
+def fit_member(name, X, y, cfg: TrainConfig, seed_offset=0, sample_weight=None):
     """Fit one member.
 
     Subsample-trained members (forests, AdaBoost, MLP) fit on a
     stratified subsample capped at cfg.rf_max_rows rows; XGBoost gets
     balanced sample weights (it has no class_weight parameter).
+    ``sample_weight`` (optional) multiplies the built-in balancing.
     """
     from src.models import SUBSAMPLE_MEMBERS
     if name in SUBSAMPLE_MEMBERS and len(y) > cfg.rf_max_rows:
@@ -124,15 +148,19 @@ def fit_member(name, X, y, cfg: TrainConfig, seed_offset=0):
                                        cfg.seed + seed_offset)
         est = make_member(name, seed=cfg.seed + seed_offset, n_jobs=cfg.n_jobs,
                           level=cfg.member_level)
-        est.fit(X[idx], y[idx])
+        _fit_weighted(est, X[idx], y[idx],
+                      None if sample_weight is None else sample_weight[idx])
         return est
     est = make_member(name, seed=cfg.seed + seed_offset, n_jobs=cfg.n_jobs,
                       level=cfg.member_level)
     if name == "xgboost":
         from sklearn.utils.class_weight import compute_sample_weight
-        est.fit(X, y, sample_weight=compute_sample_weight("balanced", y))
+        w = compute_sample_weight("balanced", y)
+        if sample_weight is not None:
+            w = w * np.asarray(sample_weight, dtype=np.float64)
+        est.fit(X, y, sample_weight=w)
     else:
-        est.fit(X, y)
+        _fit_weighted(est, X, y, sample_weight)
     return est
 
 
@@ -666,9 +694,11 @@ def main():
     oof_probs = {name: np.zeros((len(y_tr_fit), 3)) for name in cfg.members}
     skf = StratifiedKFold(n_splits=cfg.oof_splits, shuffle=True, random_state=cfg.seed)
     for fold, (f_tr, f_va) in enumerate(skf.split(X_tr, y_tr_fit)):
+        w_fold = compute_shift_weights(X_tr[f_tr], y_tr_fit[f_tr], cfg)
         for name in cfg.members:
             t0 = time.time()
-            est = fit_member(name, X_tr[f_tr], y_tr_fit[f_tr], cfg, seed_offset=fold)
+            est = fit_member(name, X_tr[f_tr], y_tr_fit[f_tr], cfg,
+                             seed_offset=fold, sample_weight=w_fold)
             oof_probs[name][f_va] = predict_proba_aligned(est, X_tr[f_va])
             log(f"  fold {fold} {name}: {time.time()-t0:.1f}s")
 
@@ -740,12 +770,14 @@ def main():
     log("Fitting members on train80 and evaluating ONCE on last-20% holdout ...")
     fitted80 = []
     ho_probs = {}
+    w80 = compute_shift_weights(X_tr, y_tr_fit, cfg)
     X_ho_cand = builder.transform(X_all_raw[ho_idx])
     X_ho = X_ho_cand[:, selected_idx]
     del X_ho_cand
     for name in cfg.members:
         t0 = time.time()
-        est = fit_member(name, X_tr, y_tr_fit, cfg, seed_offset=99)
+        est = fit_member(name, X_tr, y_tr_fit, cfg, seed_offset=99,
+                         sample_weight=w80)
         fitted80.append((name, est))
         ho_probs[name] = predict_proba_aligned(est, X_ho)
         log(f"  fit {name} on train80: {time.time()-t0:.1f}s")
@@ -791,10 +823,12 @@ def main():
                                             contamination=cfg.isolation_contamination)
             X_full, y_full = X_full[keep], y_full[keep]
             log(f"Full-fit rows after outlier filter: {len(y_full)}")
+        w_full = compute_shift_weights(X_full, y_full, cfg)
         fitted_final = []
         for name in cfg.members:
             t0 = time.time()
-            est = fit_member(name, X_full, y_full, cfg, seed_offset=7)
+            est = fit_member(name, X_full, y_full, cfg, seed_offset=7,
+                             sample_weight=w_full)
             fitted_final.append((name, est))
             log(f"  full-fit {name}: {time.time()-t0:.1f}s")
         bundle_builder = builder_final

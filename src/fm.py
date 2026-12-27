@@ -62,7 +62,7 @@ class FactorizationMachineClassifier:
         self.max_train_rows = max_train_rows
         self.seed = int(seed)
 
-    def fit(self, X, y):
+    def fit(self, X, y, sample_weight=None):
         X = np.asarray(X, dtype=np.float64)
         y = np.asarray(y)
         self.classes_ = np.unique(y)
@@ -95,6 +95,8 @@ class FactorizationMachineClassifier:
         cnt = np.bincount(ytr, minlength=C).astype(np.float64)
         cw = len(tr) / (C * np.maximum(cnt, 1.0))
         sw = cw[ytr]
+        if sample_weight is not None:
+            sw = sw * np.asarray(sample_weight, dtype=np.float64)[tr]
         ls = self.label_smoothing
         Ytr = np.full((len(tr), C), ls / max(C - 1, 1) if C > 1 else 0.0)
         Ytr[np.arange(len(tr)), ytr] = 1.0 - ls

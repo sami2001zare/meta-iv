@@ -216,6 +216,14 @@ the package applies offsets for every combiner kind.
 Stacking usually has the edge when members are diverse and OOF data
 is plentiful (ours is ~250k rows for a 30-feature meta-problem), but
 it can also learn combination rules that shift with the test period;
+the same concern applies to member *training*,addressed optionally by
+`--shift-weighting {none,balance,jtt}` (src/shift.py): pseudo-regime
+inverse-frequency weights or Just-Train-Twice error-set upweighting,
+applied as sample weights in step-4 OOF and step-6 final fits
+(docs/DISTRIBUTION_SHIFT.md). Default `none` (plain ERM) — the
+DomainBed/TableShift evidence is that tuned ERM GBDTs are the tabular
+frontier under shift, so this is a validated opt-in A/B, judged by
+regime-grouped meta-CV, not a new default;
 grouped voting is the robust middle ground (a correlated GBDT bloc
 cannot outvote the DL/linear families by sheer headcount). Having
 "multiple ensembles" helps exactly when member errors are

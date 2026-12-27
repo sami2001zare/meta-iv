@@ -55,6 +55,13 @@ class TrainConfig:
     # "auto" evaluates ga_voting / grouped_voting / stacking_lr /
     # stacking_lgbm by meta-CV on OOF rows and picks the winner.
     combiner: str = "auto"
+
+    # Distribution-shift sample weighting (src/shift.py, opt-in):
+    # "none" = plain ERM (default); "balance" = pseudo-regime
+    # inverse-frequency weights; "jtt" = Just-Train-Twice error-set
+    # upweighting.  Training-only; package inference unchanged.
+    shift_weighting: str = "none"
+    shift_upweight: float = 8.0
     preset: str = "server"  # "server" (2-core budget) | "workstation" (i9/32GB)
     max_submission_mb: float = 50.0  # hard cap for the final submission ZIP
 

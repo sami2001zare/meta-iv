@@ -876,6 +876,58 @@ def test_end_to_end_quick_package():
               f"{summary['package_check']['mean_latency_ms_per_row']:.1f} ms/row")
 
 
+
+
+def test_shift_weighting_balance_jtt_and_fit_member():
+    """Shift weighting (src/shift.py): balance upweights minority regimes,
+    JTT upweights identifier errors, and fit_member plumbs weights through
+    GBDT / seed-averaged / FM / pipeline members."""
+    from types import SimpleNamespace
+
+    from src.config import TrainConfig
+    from src.models import make_member, predict_proba_aligned  # noqa: F401
+    from src.shift import compute_shift_weights, jtt_weights, regime_balance_weights
+    from src.train import fit_member
+
+    # --- balance: minority regime gets the largest weight, mean 1 ---
+    groups = np.array([0] * 800 + [1] * 150 + [2] * 50)
+    w = regime_balance_weights(groups, power=1.0, cap=4.0)
+    assert abs(float(w.mean()) - 1.0) < 1e-9
+    assert w[-1] > w[801] > w[0], (w[-1], w[801], w[0])
+    assert np.allclose(regime_balance_weights(np.zeros(10, dtype=int)), 1.0)
+
+    # --- JTT: flipped-label rows (identifier errors) get upweighted ---
+    rng = np.random.default_rng(3)
+    n = 900
+    X = rng.normal(size=(n, 6))
+    codes = np.argmax(X[:, :3] + 0.4 * rng.normal(size=(n, 3)), axis=1)
+    y = np.array([-1, 0, 1])[codes]
+    flip = rng.random(n) < 0.12
+    y[flip] = -y[flip]
+    wj = jtt_weights(X, y, seed=3, upweight=8.0)
+    assert abs(float(wj.mean()) - 1.0) < 1e-9
+    assert wj[flip].mean() > wj[~flip].mean() * 1.5, (wj[flip].mean(), wj[~flip].mean())
+
+    # --- dispatch: none -> None; balance -> per-row weights ---
+    cfg_none = SimpleNamespace(shift_weighting="none", seed=3)
+    assert compute_shift_weights(X, y, cfg_none) is None
+    cfg_bal = SimpleNamespace(shift_weighting="balance", seed=3)
+    wb = compute_shift_weights(X, y, cfg_bal)
+    assert wb is not None and len(wb) == n and abs(float(wb.mean()) - 1.0) < 1e-9
+
+    # --- fit_member integration across member types ---
+    cfg = TrainConfig()
+    cfg.apply_quick()
+    wts = jtt_weights(X, y, seed=3, upweight=8.0)
+    assert compute_shift_weights(X, y, SimpleNamespace(
+        shift_weighting="jtt", shift_upweight=8.0, seed=3)) is not None
+    for name in ("lgbm_a", "lgbm_ms", "fm", "logreg", "xgboost"):
+        est = fit_member(name, X, y, cfg, seed_offset=0, sample_weight=wts)
+        from src.models import predict_proba_aligned as _ppa
+        proba = _ppa(est, X[:12])
+        assert proba.shape == (12, 3) and np.all(np.isfinite(proba)), name
+
+
 ALL = [
     test_fast_score_matches_sdk,
     test_builder_row_parity_and_clipping,
@@ -890,6 +942,7 @@ ALL = [
     test_tabicl_distilled_student_parity_and_no_teacher_shipped,
     test_dl_gradient_check_and_parity,
     test_fm_interaction_learning_and_parity,
+    test_shift_weighting_balance_jtt_and_fit_member,
     test_temperature_scaling_improves_nll,
     test_pair_screening_planted_interaction,
     test_combiner_framework_and_package_parity,

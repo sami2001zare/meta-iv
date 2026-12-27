@@ -167,12 +167,15 @@ class SeedAveragedClassifier:
         self.seeds = tuple(int(s) for s in seeds)
         self.kwargs = dict(kwargs)
 
-    def fit(self, X, y):
+    def fit(self, X, y, sample_weight=None):
         self.classes_ = np.unique(np.asarray(y))
         self.estimators_ = []
         for s in self.seeds:
             est = self.factory(s, **self.kwargs)
-            est.fit(X, y)
+            if sample_weight is None:
+                est.fit(X, y)
+            else:
+                est.fit(X, y, sample_weight=sample_weight)
             self.estimators_.append(est)
         return self
 
@@ -447,7 +450,10 @@ class CentroidKnnClassifier:
             self._col_median = med
         return np.where(np.isfinite(X), X, self._col_median)
 
-    def fit(self, X, y):
+    def fit(self, X, y, sample_weight=None):
+        # sample_weight accepted for interface uniformity but unused:
+        # prototypes are drawn class-proportionally and neighbour
+        # votes are unweighted counts in the package mirror.
         y = np.asarray(y)
         self.classes_ = np.unique(y)
         codes = np.searchsorted(self.classes_, y)
