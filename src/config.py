@@ -62,6 +62,7 @@ class TrainConfig:
     # upweighting.  Training-only; package inference unchanged.
     shift_weighting: str = "none"
     shift_upweight: float = 8.0
+    shift_dro_eta: float = 0.01  # GroupDRO exponentiated-gradient step (dlp/fm)
     preset: str = "server"  # "server" (2-core budget) | "workstation" (i9/32GB)
     max_submission_mb: float = 50.0  # hard cap for the final submission ZIP
 

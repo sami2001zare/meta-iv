@@ -54,7 +54,7 @@ from src.combiner import (  # noqa: E402
     expanded_weights, fit_combiner, regime_groups, with_tuned_offsets,
 )
 from src.config import TrainConfig  # noqa: E402
-from src.shift import compute_shift_weights  # noqa: E402
+from src.shift import compute_shift_groups, compute_shift_weights  # noqa: E402
 from src.disagreement import disagreement_report, format_markdown  # noqa: E402
 from src.features import RowFeatureBuilder  # noqa: E402
 from src.ga import FEATURE_GA_VERSION, optimize_ensemble_weights, optimize_feature_mask  # noqa: E402
@@ -113,6 +113,8 @@ def build_cfg(args) -> TrainConfig:
     cfg.shift_weighting = getattr(args, "shift_weighting", "none") or "none"
     if getattr(args, "shift_upweight", None) is not None:
         cfg.shift_upweight = float(args.shift_upweight)
+    if getattr(args, "shift_dro_eta", None) is not None:
+        cfg.shift_dro_eta = float(args.shift_dro_eta)
     return cfg
 
 
@@ -146,13 +148,15 @@ def add_common_arguments(parser):
                         help="workstation = all cores + larger caps (i9/32GB)")
     parser.add_argument("--max-submission-mb", type=float, default=None,
                         help="hard cap for the final submission ZIP (default: 50 MB)")
-    parser.add_argument("--shift-weighting", choices=["none", "balance", "jtt"],
+    parser.add_argument("--shift-weighting", choices=["none", "balance", "jtt", "dro"],
                         default="none",
                         help="distribution-shift sample weighting for member "
                              "training (none=ERM, balance=pseudo-regime "
                              "inverse-frequency, jtt=Just-Train-Twice errors)")
     parser.add_argument("--shift-upweight", type=float, default=None,
                         help="JTT error-row upweight factor (default: 8)")
+    parser.add_argument("--shift-dro-eta", type=float, default=None,
+                        help="GroupDRO step size for dlp/fm in dro mode (default: 0.01)")
     parser.add_argument("--zip-dir", type=Path, default=ROOT / "submissions",
                         help="directory for versioned submission ZIPs")
     parser.add_argument("--no-zip", action="store_true", help="skip versioned ZIP + registry")
@@ -431,6 +435,7 @@ def _oof_fingerprint(meta, sel, cfg) -> str:
         "rf_max_rows": cfg.rf_max_rows,
         "shift_weighting": cfg.shift_weighting,
         "shift_upweight": cfg.shift_upweight,
+        "shift_dro_eta": cfg.shift_dro_eta,
     })
 
 
@@ -460,10 +465,11 @@ def stage_oof(args) -> dict:
     skf = StratifiedKFold(n_splits=cfg.oof_splits, shuffle=True, random_state=cfg.seed)
     for fold, (f_tr, f_va) in enumerate(skf.split(X_sel, y)):
         w_fold = compute_shift_weights(X_sel[f_tr], y[f_tr], cfg)
+        groups_fold = compute_shift_groups(X_sel[f_tr], cfg)
         for name in cfg.members:
             t0 = time.time()
             est = fit_member(name, X_sel[f_tr], y[f_tr], cfg, seed_offset=fold,
-                             sample_weight=w_fold)
+                             sample_weight=w_fold, groups=groups_fold)
             probs[name][f_va] = predict_proba_aligned(est, X_sel[f_va]).astype(np.float32)
             log(f"  fold {fold} {name}: {time.time()-t0:.1f}s")
     np.savez(npz_path, **probs)
@@ -620,6 +626,7 @@ def stage_final(args) -> dict:
         "seed": cfg.seed, "rf_max_rows": cfg.rf_max_rows,
         "shift_weighting": cfg.shift_weighting,
         "shift_upweight": cfg.shift_upweight,
+        "shift_dro_eta": cfg.shift_dro_eta,
     })
 
     log(f"Loading {args.data} for final fits (fingerprint check) ...")
@@ -659,10 +666,11 @@ def stage_final(args) -> dict:
         X_ho = builder.transform(X_raw[val_start:])[:, selected_idx]
         fitted80, ho_probs = [], {}
         w80 = compute_shift_weights(X_tr_sel, y_tr_cache, cfg)
+        groups80 = compute_shift_groups(X_tr_sel, cfg)
         for name in members:
             t0 = time.time()
             est = fit_member(name, X_tr_sel, y_tr_cache, cfg, seed_offset=99,
-                             sample_weight=w80)
+                             sample_weight=w80, groups=groups80)
             fitted80.append((name, est))
             ho_probs[name] = predict_proba_aligned(est, X_ho)
             log(f"  fit {name} on train80: {time.time()-t0:.1f}s")
@@ -705,11 +713,12 @@ def stage_final(args) -> dict:
                                             contamination=cfg.isolation_contamination)
             X_full, y_full = X_full[keep], y_full[keep]
         w_full = compute_shift_weights(X_full, y_full, cfg)
+        groups_full = compute_shift_groups(X_full, cfg)
         fitted_final = []
         for name in members:
             t0 = time.time()
             est = fit_member(name, X_full, y_full, cfg, seed_offset=7,
-                             sample_weight=w_full)
+                             sample_weight=w_full, groups=groups_full)
             fitted_final.append((name, est))
             log(f"  full-fit {name}: {time.time()-t0:.1f}s")
         del X_full
@@ -721,9 +730,11 @@ def stage_final(args) -> dict:
             if X_tr_sel is None:
                 X_tr_sel = load_train_selected()
             w80 = compute_shift_weights(X_tr_sel, y_tr_cache, cfg)
+            groups80 = compute_shift_groups(X_tr_sel, cfg)
             fitted80 = [(name, fit_member(name, X_tr_sel, y_tr_cache, cfg,
                                           seed_offset=99,
-                                          sample_weight=w80)) for name in members]
+                                          sample_weight=w80,
+                                          groups=groups80)) for name in members]
         fitted_final = fitted80
         bundle_builder = builder
 

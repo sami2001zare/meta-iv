@@ -45,7 +45,7 @@ now implement as an opt-in (`--shift-weighting`, below).
 | Repo family | Representatives | Verdict for us |
 |---|---|---|
 | OOD robustness (neural) | IRM, REx, Fishr, DWA, CnC, LfF | **Reject.** Deep nets + true domain labels assumed; DomainBed/TableShift/Wild-Time all find no consistent gain over tuned ERM. DWA's *spirit* (weight averaging) is already our seed-averaged/bagged members. |
-| Group DRO / CVaR DRO | Sagawa et al. | **Partial.** Needs group labels; we only have pseudo-regimes. Our synthetic arm E (one-step worst-group reweighting) gave ≈ balance, no extra gain. The cheap special case (inverse-frequency upsampling) is implemented as `balance`. |
+| Group DRO / CVaR DRO | Sagawa et al. | **Partial -> implemented (opt-in).** Needs group labels; we only have pseudo-regimes. One-step worst-group reweighting (arm E) gave ≈ balance, but true exponentiated-gradient GroupDRO is now implemented inside dlp/fm for `--shift-weighting dro` (synthetic worst-group: dlp 0.412->0.464, fm 0.487->0.530); other members get the `balance` weights. |
 | JTT (no group labels) | Just Train Twice (ICML'21) | **Adopt (opt-in).** Underfit identifier -> upweight its training errors -> retrain. Best transfer arm in our synthetic benchmark (below). Implemented as `--shift-weighting jtt`. |
 | Domain generalization (vision) | episodic training, jigsaw, MixStyle, SWAD, prompt methods... | **Reject** (modality). SWAD's flat-minima idea survives only as seed/bag averaging, already present. |
 | Domain adaptation | DANN, DeepCORAL, MMD, contrastive DA... | **Reject.** All need unlabeled *target* data at training time; hidden-test features are unavailable then (by design). |
@@ -83,7 +83,9 @@ proxy; a regime-grouped GA fitness remains a possible future arm).
 
 ## Implemented: `--shift-weighting {none,balance,jtt}`
 
-`src/shift.py` + `TrainConfig.shift_weighting` (default `none`):
+`src/shift.py` + `TrainConfig.shift_weighting` (default `none`;
+`dro` runs exponentiated-gradient GroupDRO inside dlp/fm over the
+pseudo-regime groups, `--shift-dro-eta`):
 per-fold sample weights in step 4 (OOF), step-6 train80/full fits, and
 the monolith `src/train.py` path; XGBoost balancing is multiplied,
 pipelines use `clf__sample_weight` routing, `dlp`/`fm`/seed-averaged

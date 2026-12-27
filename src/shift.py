@@ -81,7 +81,10 @@ def compute_shift_weights(X, y, cfg):
     if mode == "none":
         return None
     X = np.asarray(X)
-    if mode == "balance":
+    if mode in ("balance", "dro"):
+        # "dro": non-gradient members get the one-step balance weights;
+        # dlp/fm additionally receive the groups themselves and run
+        # true exponentiated-gradient GroupDRO (compute_shift_groups).
         groups = regime_groups(X, seed=int(getattr(cfg, "seed", 42)))
         return regime_balance_weights(groups)
     if mode == "jtt":
@@ -90,3 +93,16 @@ def compute_shift_weights(X, y, cfg):
             upweight=float(getattr(cfg, "shift_upweight", 8.0)))
     raise ValueError(f"unknown shift_weighting mode: {mode!r} "
                      "(expected 'none', 'balance' or 'jtt')")
+
+
+def compute_shift_groups(X, cfg):
+    """Pseudo-regime group ids for GroupDRO members, or None.
+
+    Only mode ``"dro"`` needs groups (for dlp/fm); computed on the
+    exact rows being fitted so no information crosses fold boundaries
+    beyond the unsupervised clustering already used for balance mode.
+    """
+    mode = str(getattr(cfg, "shift_weighting", "none") or "none").lower()
+    if mode != "dro":
+        return None
+    return regime_groups(np.asarray(X), seed=int(getattr(cfg, "seed", 42)))

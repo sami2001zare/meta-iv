@@ -50,7 +50,7 @@ class FactorizationMachineClassifier:
 
     def __init__(self, n_factors=16, epochs=28, patience=6, batch_size=1024,
                  learning_rate=0.01, weight_decay=3e-4, label_smoothing=0.05,
-                 val_frac=0.12, max_train_rows=None, seed=42):
+                 val_frac=0.12, max_train_rows=None, seed=42, dro_eta=0.0):
         self.n_factors = int(n_factors)
         self.epochs = int(epochs)
         self.patience = int(patience)
@@ -61,8 +61,10 @@ class FactorizationMachineClassifier:
         self.val_frac = float(val_frac)
         self.max_train_rows = max_train_rows
         self.seed = int(seed)
+        # GroupDRO eta (>0 enables DRO when fit() receives group ids).
+        self.dro_eta = float(dro_eta)
 
-    def fit(self, X, y, sample_weight=None):
+    def fit(self, X, y, sample_weight=None, groups=None):
         X = np.asarray(X, dtype=np.float64)
         y = np.asarray(y)
         self.classes_ = np.unique(y)
@@ -90,6 +92,17 @@ class FactorizationMachineClassifier:
         if self.max_train_rows and len(tr) > int(self.max_train_rows):
             tr = rng.choice(tr, size=int(self.max_train_rows), replace=False)
         Ztr, ytr = Z[tr], codes[tr]
+
+        # GroupDRO setup (active only if groups given and dro_eta > 0).
+        dro_active = groups is not None and self.dro_eta > 0
+        gtr = None
+        n_groups_fm = 0
+        if groups is not None:
+            guniq, gcodes_all = np.unique(np.asarray(groups), return_inverse=True)
+            gtr = np.asarray(gcodes_all).ravel()[tr]
+            n_groups_fm = len(guniq)
+        dro_log_q = np.zeros(n_groups_fm) if dro_active else None
+        self.dro_q_ = None
         Zva, yva = Z[va], codes[va]
 
         cnt = np.bincount(ytr, minlength=C).astype(np.float64)
@@ -130,6 +143,23 @@ class FactorizationMachineClassifier:
                 bi = perm[s:s + self.batch_size]
                 Zb, Yb, wb = Ztr[bi], Ytr[bi], sw[bi]
                 P = _softmax(_logits(Zb, W, V, b))
+                if dro_active:
+                    ce_b = -np.log(np.clip(
+                        P[np.arange(len(bi)), ytr[bi]], 1e-12, None))
+                    gb = gtr[bi]
+                    gl = np.zeros(n_groups_fm)
+                    present = np.zeros(n_groups_fm, dtype=bool)
+                    for g in range(n_groups_fm):
+                        m = gb == g
+                        if m.any():
+                            gl[g] = float(ce_b[m].mean()); present[g] = True
+                    dro_log_q[present] += self.dro_eta * gl[present]
+                    dro_log_q -= dro_log_q.max()
+                    q = np.exp(dro_log_q); q /= q.sum()
+                    self.dro_q_ = q.copy()
+                    denom = np.zeros(n_groups_fm)
+                    np.add.at(denom, gb, wb)
+                    wb = wb * q[gb] / np.maximum(denom[gb], 1e-12)
                 G = (P - Yb) * wb[:, None]
                 G /= wb.sum()
                 g_b = G.sum(axis=0)

@@ -55,7 +55,8 @@ FAMILIES = {
                  "xgboost", "histgb", "adaboost", "catboost"],
     "bagging": ["random_forest", "extratrees"],
     "linear": ["logreg", "lda", "gnb", "fm"],
-    "dl": ["dlp", "mlp"],
+    "dl": ["dlp", "dlp_scarf", "mlp"],
+    "additive": ["ebm"],
     "neighbourhood": ["centroid_knn"],
     "distilled": ["tabpfn", "tabicl"],
 }

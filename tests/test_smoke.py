@@ -928,6 +928,147 @@ def test_shift_weighting_balance_jtt_and_fit_member():
         assert proba.shape == (12, 3) and np.all(np.isfinite(proba)), name
 
 
+
+
+def test_ebm_learning_and_parity():
+    """EBM member: learns interactions; package lookup-table parity <1e-6."""
+    import warnings
+    warnings.filterwarnings("ignore")
+    from src.models import MEMBER_NAMES, OPTIONAL_MEMBERS, make_member, predict_proba_aligned
+    from src.scoring_fast import LABELS as _LABELS, fast_score as _fs
+    from src.train import convert_member
+
+    rng = np.random.default_rng(3)
+    n, d = 6000, 30
+    X = rng.normal(size=(n, d))
+    s0 = X[:, 0] * X[:, 1] - X[:, 2] + 0.7 * X[:, 3] * X[:, 4]
+    s1 = X[:, 2] * X[:, 5] + X[:, 1] - 0.7 * X[:, 0] * X[:, 3]
+    s2 = -X[:, 0] * X[:, 1] + X[:, 4] * X[:, 5] - X[:, 2]
+    S = np.vstack([s0, s1, s2]).T + rng.normal(size=(n, 3)) * 0.8
+    y = np.array(_LABELS)[np.argmax(S, axis=1)]
+    tr, te = slice(0, 4500), slice(4500, 6000)
+
+    est = make_member("ebm", seed=3, n_jobs=2, level="fast")
+    est.fit(X[tr], y[tr])
+    assert est.val_loss_history_[-1] < est.val_loss_history_[0] + 0.05
+    pred = np.array(_LABELS)[np.argmax(est.predict_proba(X[te]), axis=1)]
+    sc = _fs(y[te], pred)["score"]
+    const = _fs(y[te], np.zeros(1500, dtype=int))["score"]
+    assert sc > const + 0.05, (sc, const)
+    assert "ebm" in OPTIONAL_MEMBERS and "ebm" not in MEMBER_NAMES
+
+    name, kind, payload, cidx = convert_member("ebm", est)
+    assert kind == "ebm"
+    assert set(payload) == {"bias", "median", "edges", "nbins", "terms",
+                            "pair_i", "pair_j", "pair_terms", "pair_bins"}
+    spec = importlib.util.spec_from_file_location(
+        "pkg_model_ebm", ROOT / "submission/model.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    m = mod.Model.__new__(mod.Model)
+    outs = np.array([m._member_probs(kind, payload, cidx,
+                                     X[4500 + i:4501 + i])[0] for i in range(100)])
+    ref = predict_proba_aligned(est, X[4500:4600])
+    print(f"  ebm maxdiff={np.max(np.abs(outs - ref)):.2e} score={sc:.4f}")
+    assert np.max(np.abs(outs - ref)) < 1e-6
+
+
+def test_scarf_gradient_and_learning():
+    """SCARF: InfoNCE gradients == finite differences; pretrain+finetune learns."""
+    import warnings
+    warnings.filterwarnings("ignore")
+    from src.dl import NumpyMLPClassifier
+    from src.models import make_member
+    from src.scoring_fast import LABELS as _LABELS, fast_score as _fs
+    from src.train import convert_member
+
+    rng = np.random.default_rng(0)
+    clf = NumpyMLPClassifier(hidden_dims=(6,), dropout=0.0, dtype=np.float64,
+                             scarf_temp=0.5)
+    params = clf._init_params(rng, [5, 6, 3])
+    V1 = rng.normal(size=(9, 5)); V2 = rng.normal(size=(9, 5))
+    _, grads = clf._scarf_loss_and_grads(V1, V2, params)
+    maxerr = 0.0
+    for li, (W, b) in enumerate(params):
+        for arr, garr in [(W, grads[li][0]), (b, grads[li][1])]:
+            it = np.nditer(arr, flags=["multi_index"])
+            while not it.finished:
+                idx = it.multi_index; orig = arr[idx]
+                arr[idx] = orig + 1e-6
+                lp, _ = clf._scarf_loss_and_grads(V1, V2, params)
+                arr[idx] = orig - 1e-6
+                lm, _ = clf._scarf_loss_and_grads(V1, V2, params)
+                arr[idx] = orig
+                maxerr = max(maxerr, abs((lp - lm) / 2e-6 - garr[idx]))
+                it.iternext()
+    assert maxerr < 1e-6, maxerr
+
+    # Learning: SCARF-pretrained fine-tune is not worse than plain dlp here.
+    rng = np.random.default_rng(1)
+    n, d = 4000, 20
+    X = rng.normal(size=(n, d))
+    codes = np.argmax(X[:, :3] + rng.normal(size=(n, 3)) * 0.7, axis=1)
+    y = np.array(_LABELS)[codes]
+    scores = {}
+    for tag, kw in [("plain", {}), ("scarf", dict(scarf_epochs=30))]:
+        m = NumpyMLPClassifier(hidden_dims=(32,), epochs=12, patience=4,
+                               seed=5, **kw)
+        m.fit(X[:3200], y[:3200])
+        p = m.predict_proba(X[3200:])
+        scores[tag] = _fs(y[3200:], np.array(_LABELS)[np.argmax(p, axis=1)])["score"]
+        if tag == "scarf":
+            assert m.scarf_loss_history_[-1] < m.scarf_loss_history_[0] + 0.05
+    assert scores["scarf"] >= scores["plain"] - 0.02, scores
+
+    # Builder wiring: dlp_scarf shares the numpy_mlp package kind.
+    est = make_member("dlp_scarf", seed=1, n_jobs=2, level="fast")
+    assert est.scarf_epochs > 0
+    est.fit(X[:800], y[:800])
+    _, kind, _, _ = convert_member("dlp_scarf", est)
+    assert kind == "numpy_mlp"
+
+
+def test_groupdro_dlp_fm_worst_group():
+    """GroupDRO (dlp/fm): exponentiated group weights improve worst-group acc."""
+    import warnings
+    warnings.filterwarnings("ignore")
+    from src.config import TrainConfig
+    from src.dl import NumpyMLPClassifier
+    from src.fm import FactorizationMachineClassifier
+    from src.train import fit_member
+
+    rng = np.random.default_rng(2)
+    n = 6000
+    X = rng.normal(size=(n, 10))
+    codes = np.argmax(X[:, :3] + rng.normal(size=(n, 3)) * 0.8, axis=1)
+    g = np.where(rng.random(n) < 0.25, 1, 0)
+    X[g == 1, 0] = -X[g == 1, 0] * 2  # group B is harder / shifted
+    y = np.array([-1, 0, 1])[codes]
+
+    def worst_acc(est):
+        accs = []
+        for gg in (0, 1):
+            m = g == gg
+            accs.append(float(np.mean(
+                np.argmax(est.predict_proba(X[m]), axis=1) == codes[m])))
+        return min(accs)
+
+    cfgs = [(NumpyMLPClassifier, dict(hidden_dims=(32,), epochs=10, patience=4)),
+            (FactorizationMachineClassifier, dict(n_factors=8, epochs=10))]
+    for Cls, kw in cfgs:
+        erm = Cls(seed=5, dro_eta=0.0, **kw); erm.fit(X, y)
+        dro = Cls(seed=5, dro_eta=0.05, **kw); dro.fit(X, y, groups=g)
+        assert dro.dro_q_ is not None and abs(float(dro.dro_q_.sum()) - 1.0) < 1e-9
+        w_erm, w_dro = worst_acc(erm), worst_acc(dro)
+        print(f"  {Cls.__name__} worst-group erm={w_erm:.3f} dro={w_dro:.3f}")
+        assert w_dro >= w_erm - 0.005, (w_erm, w_dro)
+
+    # fit_member plumbing: cfg eta is applied when groups are passed.
+    cfg = TrainConfig(); cfg.apply_quick(); cfg.shift_dro_eta = 0.05
+    est = fit_member("fm", X, y, cfg, seed_offset=0, groups=g)
+    assert est.dro_eta == 0.05 and est.dro_q_ is not None
+
+
 ALL = [
     test_fast_score_matches_sdk,
     test_builder_row_parity_and_clipping,
@@ -943,6 +1084,9 @@ ALL = [
     test_dl_gradient_check_and_parity,
     test_fm_interaction_learning_and_parity,
     test_shift_weighting_balance_jtt_and_fit_member,
+    test_ebm_learning_and_parity,
+    test_scarf_gradient_and_learning,
+    test_groupdro_dlp_fm_worst_group,
     test_temperature_scaling_improves_nll,
     test_pair_screening_planted_interaction,
     test_combiner_framework_and_package_parity,

@@ -50,7 +50,7 @@ from ea_sdk.metrics import evaluate as sdk_evaluate  # noqa: E402
 from src.calibration import fit_temperatures, temper_member_probs, temper_probs  # noqa: E402
 from src.combiner import apply_combiner, choose_combiner, equal_voting_spec, evaluate_combiners, expanded_weights, fit_combiner, regime_groups, with_tuned_offsets  # noqa: E402
 from src.config import TrainConfig  # noqa: E402
-from src.shift import compute_shift_weights  # noqa: E402
+from src.shift import compute_shift_groups, compute_shift_weights  # noqa: E402
 from src.disagreement import disagreement_report, format_markdown  # noqa: E402
 from src.eda import write_eda  # noqa: E402
 from src.features import RowFeatureBuilder  # noqa: E402
@@ -112,13 +112,20 @@ def load_data(path: Path) -> pd.DataFrame:
     return df
 
 
-def _fit_weighted(est, X, y, sample_weight=None):
-    """Fit with optional per-row weights (shift weighting, src/shift.py).
+def _fit_weighted(est, X, y, sample_weight=None, groups=None):
+    """Fit with optional per-row weights / DRO groups (src/shift.py).
 
-    Pipelines need ``<last-step>__sample_weight`` routing; members that
-    do not accept weights at all (distilled-teacher students, LDA)
+    GroupDRO members (dlp/fm with dro_eta set by fit_member) receive
+    ``groups``; pipelines need ``<last-step>__sample_weight`` routing;
+    members that accept neither (distilled-teacher students, LDA)
     fall back to a plain fit.
     """
+    if groups is not None and hasattr(est, "dro_eta"):
+        try:
+            est.fit(X, y, sample_weight=sample_weight, groups=groups)
+            return est
+        except TypeError:
+            pass
     if sample_weight is None:
         est.fit(X, y)
         return est
@@ -134,7 +141,8 @@ def _fit_weighted(est, X, y, sample_weight=None):
     return est
 
 
-def fit_member(name, X, y, cfg: TrainConfig, seed_offset=0, sample_weight=None):
+def fit_member(name, X, y, cfg: TrainConfig, seed_offset=0, sample_weight=None,
+               groups=None):
     """Fit one member.
 
     Subsample-trained members (forests, AdaBoost, MLP) fit on a
@@ -148,11 +156,16 @@ def fit_member(name, X, y, cfg: TrainConfig, seed_offset=0, sample_weight=None):
                                        cfg.seed + seed_offset)
         est = make_member(name, seed=cfg.seed + seed_offset, n_jobs=cfg.n_jobs,
                           level=cfg.member_level)
+        if groups is not None and hasattr(est, "dro_eta"):
+            est.dro_eta = float(getattr(cfg, "shift_dro_eta", 0.01))
         _fit_weighted(est, X[idx], y[idx],
-                      None if sample_weight is None else sample_weight[idx])
+                      None if sample_weight is None else sample_weight[idx],
+                      None if groups is None else groups[idx])
         return est
     est = make_member(name, seed=cfg.seed + seed_offset, n_jobs=cfg.n_jobs,
                       level=cfg.member_level)
+    if groups is not None and hasattr(est, "dro_eta"):
+        est.dro_eta = float(getattr(cfg, "shift_dro_eta", 0.01))
     if name == "xgboost":
         from sklearn.utils.class_weight import compute_sample_weight
         w = compute_sample_weight("balanced", y)
@@ -160,7 +173,7 @@ def fit_member(name, X, y, cfg: TrainConfig, seed_offset=0, sample_weight=None):
             w = w * np.asarray(sample_weight, dtype=np.float64)
         est.fit(X, y, sample_weight=w)
     else:
-        _fit_weighted(est, X, y, sample_weight)
+        _fit_weighted(est, X, y, sample_weight, groups=groups)
     return est
 
 
@@ -244,7 +257,7 @@ def convert_member(name, est):
                    "n_neighbors": int(est.n_neighbors_),
                    "n_classes": int(len(est.classes_))}
         return (name, "centroid_knn", payload, member_class_idx(est))
-    if name == "dlp":
+    if name in ("dlp", "dlp_scarf"):
         # The package forward pass casts these to float32 anyway; store
         # them in float32 to avoid paying float64 size in the bundle.
         payload = {"weights": [(np.asarray(W, dtype=np.float32),
@@ -261,6 +274,9 @@ def convert_member(name, est):
                    "center": np.asarray(est.center_, dtype=np.float64),
                    "scale": np.asarray(est.scale_, dtype=np.float64)}
         return (name, "fm", payload, member_class_idx(est))
+    if name == "ebm":
+        # EBM/GA^2M lookup tables; package forward is binning + table sums.
+        return (name, "ebm", est.package_payload(), member_class_idx(est))
     if name in ("random_forest", "extratrees"):
         return (name, "forest", _forest_payload(est), member_class_idx(est))
     # histgb, logreg, lda, gnb, mlp: plain sklearn estimators/pipelines.
@@ -695,10 +711,12 @@ def main():
     skf = StratifiedKFold(n_splits=cfg.oof_splits, shuffle=True, random_state=cfg.seed)
     for fold, (f_tr, f_va) in enumerate(skf.split(X_tr, y_tr_fit)):
         w_fold = compute_shift_weights(X_tr[f_tr], y_tr_fit[f_tr], cfg)
+        groups_fold = compute_shift_groups(X_tr[f_tr], cfg)
         for name in cfg.members:
             t0 = time.time()
             est = fit_member(name, X_tr[f_tr], y_tr_fit[f_tr], cfg,
-                             seed_offset=fold, sample_weight=w_fold)
+                             seed_offset=fold, sample_weight=w_fold,
+                             groups=groups_fold)
             oof_probs[name][f_va] = predict_proba_aligned(est, X_tr[f_va])
             log(f"  fold {fold} {name}: {time.time()-t0:.1f}s")
 
@@ -771,13 +789,14 @@ def main():
     fitted80 = []
     ho_probs = {}
     w80 = compute_shift_weights(X_tr, y_tr_fit, cfg)
+    groups80 = compute_shift_groups(X_tr, cfg)
     X_ho_cand = builder.transform(X_all_raw[ho_idx])
     X_ho = X_ho_cand[:, selected_idx]
     del X_ho_cand
     for name in cfg.members:
         t0 = time.time()
         est = fit_member(name, X_tr, y_tr_fit, cfg, seed_offset=99,
-                         sample_weight=w80)
+                         sample_weight=w80, groups=groups80)
         fitted80.append((name, est))
         ho_probs[name] = predict_proba_aligned(est, X_ho)
         log(f"  fit {name} on train80: {time.time()-t0:.1f}s")
@@ -824,11 +843,12 @@ def main():
             X_full, y_full = X_full[keep], y_full[keep]
             log(f"Full-fit rows after outlier filter: {len(y_full)}")
         w_full = compute_shift_weights(X_full, y_full, cfg)
+        groups_full = compute_shift_groups(X_full, cfg)
         fitted_final = []
         for name in cfg.members:
             t0 = time.time()
             est = fit_member(name, X_full, y_full, cfg, seed_offset=7,
-                             sample_weight=w_full)
+                             sample_weight=w_full, groups=groups_full)
             fitted_final.append((name, est))
             log(f"  full-fit {name}: {time.time()-t0:.1f}s")
         bundle_builder = builder_final

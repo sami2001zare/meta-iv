@@ -75,7 +75,7 @@ LABELS = [-1, 0, 1]
 MEMBER_NAMES = ["lgbm_a", "lgbm_b", "lgbm_bagged", "lgbm_ms", "xgboost", "histgb", "dlp", "fm",
                 "random_forest", "extratrees", "logreg", "lda", "centroid_knn"]
 OPTIONAL_MEMBERS = ["lgbm_goss", "lgbm_dart", "adaboost", "mlp", "gnb", "catboost",
-                    "tabpfn", "tabicl"]
+                    "tabpfn", "tabicl", "ebm", "dlp_scarf"]
 ALL_MEMBERS = MEMBER_NAMES + OPTIONAL_MEMBERS
 # Members trained on a stratified row subsample (fit_member handles cap).
 SUBSAMPLE_MEMBERS = ("random_forest", "extratrees", "adaboost", "mlp", "centroid_knn",
@@ -398,6 +398,37 @@ def make_fm(seed=42, n_jobs=2, level="full"):
         max_train_rows=None, seed=seed + 707)
 
 
+def make_ebm(seed=42, n_jobs=2, level="full"):
+    """EBM/GA^2M additive model (src/ebm.py) -- opt-in diversity member.
+
+    Cyclic binned boosting with screened pairwise surfaces; ships as
+    lookup tables (kind "ebm").  Slower per fit than the linear family
+    (cyclic over all features), hence opt-in.
+    """
+    from src.ebm import EBMClassifier
+    if level == "fast":
+        return EBMClassifier(max_bins=24, pair_bins=10, max_cycles=28,
+                             n_pairs=8, max_train_rows=60_000, seed=seed + 999)
+    return EBMClassifier(max_bins=32, pair_bins=12, max_cycles=35,
+                         n_pairs=12, seed=seed + 999)
+
+
+def make_dlp_scarf(seed=42, n_jobs=2, level="full"):
+    """dlp with SCARF contrastive pretraining (src/dl.py) -- opt-in.
+
+    Same architecture/package kind ("numpy_mlp") as dlp; only training
+    differs: InfoNCE pretraining on corrupted views, then fine-tune.
+    """
+    from src.dl import NumpyMLPClassifier
+    if level == "fast":
+        return NumpyMLPClassifier(
+            hidden_dims=(128, 64), epochs=15, patience=5, batch_size=512,
+            max_train_rows=40_000, seed=seed + 444, scarf_epochs=20)
+    return NumpyMLPClassifier(
+        hidden_dims=(256, 128), epochs=40, patience=7, batch_size=512,
+        max_train_rows=None, seed=seed + 444, scarf_epochs=25)
+
+
 def make_catboost(seed=42, n_jobs=2, level="full"):
     """CatBoost (oblivious trees) -- opt-in heavyweight GBDT.
 
@@ -564,6 +595,8 @@ BUILDERS = {
     "mlp": make_mlp,
     "dlp": make_dlp,
     "fm": make_fm,
+    "ebm": make_ebm,
+    "dlp_scarf": make_dlp_scarf,
     "catboost": make_catboost,
     "centroid_knn": make_centroid_knn,
     "tabpfn": make_tabpfn,

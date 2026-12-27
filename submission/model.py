@@ -224,6 +224,33 @@ class Model:
         e = np.exp(logits)
         return e / e.sum(axis=1, keepdims=True)
 
+    def _ebm_probs(self, payload, X):
+        """EBM/GA^2M forward: quantile binning + lookup-table sums."""
+        X = np.asarray(X, dtype=np.float64)
+        median = np.asarray(payload["median"], dtype=np.float64)
+        Xi = np.where(np.isfinite(X), X, median)
+        edges = np.asarray(payload["edges"], dtype=np.float64)  # (d, B-1) inf-padded
+        terms = np.asarray(payload["terms"], dtype=np.float64)  # (d, B, C)
+        bins = np.sum(Xi[:, :, None] > edges[None, :, :], axis=2)  # (n, d)
+        F = np.tile(np.asarray(payload["bias"], dtype=np.float64),
+                    (len(X), 1)).copy()
+        d = X.shape[1]
+        F += np.sum(terms[np.arange(d)[None, :], bins], axis=1)
+        pair_i = np.asarray(payload["pair_i"]).ravel()
+        if len(pair_i):
+            pair_j = np.asarray(payload["pair_j"]).ravel()
+            pair_terms = np.asarray(payload["pair_terms"], dtype=np.float64)
+            nbins = np.asarray(payload["nbins"])
+            Bp = int(payload["pair_bins"])
+            for k in range(len(pair_i)):
+                i = int(pair_i[k]); j = int(pair_j[k])
+                bi = np.minimum(bins[:, i] * Bp // max(int(nbins[i]), 1), Bp - 1)
+                bj = np.minimum(bins[:, j] * Bp // max(int(nbins[j]), 1), Bp - 1)
+                F += pair_terms[k, bi, bj]
+        F = F - F.max(axis=1, keepdims=True)
+        e = np.exp(F)
+        return e / e.sum(axis=1, keepdims=True)
+
     def _member_probs(self, kind, payload, class_idx, X):
         if kind == "booster":
             proba = np.asarray(payload.predict(X), dtype=np.float64)
@@ -259,6 +286,8 @@ class Model:
             proba = self._numpy_mlp_probs(payload, X)
         elif kind == "fm":
             proba = self._fm_probs(payload, X)
+        elif kind == "ebm":
+            proba = self._ebm_probs(payload, X)
         elif kind == "forest":
             proba = self._forest_probs(payload, X[0].astype(np.float64))
         elif kind == "adaboost":

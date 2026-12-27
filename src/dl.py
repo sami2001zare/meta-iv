@@ -38,6 +38,10 @@ class NumpyMLPClassifier:
         max_train_rows=None,
         seed=42,
         dtype=np.float32,
+        scarf_epochs=0,
+        scarf_rho=0.3,
+        scarf_temp=0.5,
+        dro_eta=0.0,
     ):
         self.hidden_dims = tuple(hidden_dims)
         self.dropout = float(dropout)
@@ -52,6 +56,14 @@ class NumpyMLPClassifier:
         self.max_train_rows = max_train_rows
         self.seed = int(seed)
         self.dtype = dtype
+        # SCARF self-supervised pretraining (Bahri et al. 2022):
+        # scarf_epochs=0 disables; >0 contrasts corrupted views before
+        # supervised fine-tuning.  dro_eta>0 enables GroupDRO when fit()
+        # receives group ids (see src/shift.py --shift-weighting dro).
+        self.scarf_epochs = int(scarf_epochs)
+        self.scarf_rho = float(scarf_rho)
+        self.scarf_temp = float(scarf_temp)
+        self.dro_eta = float(dro_eta)
 
     # -- setup ------------------------------------------------------------
     def _init_params(self, rng, dims):
@@ -159,8 +171,119 @@ class NumpyMLPClassifier:
         return -float(np.sum(weights[:, None] * targets * np.log(
             np.clip(probs, 1e-12, None))) / weights.sum())
 
+    # -- SCARF pretraining ---------------------------------------------------
+    def _encoder_forward(self, Xb, params):
+        """Last hidden activation + caches for a dropout-free forward."""
+        _, caches = self._forward(Xb, params, training=False, rng=None)
+        return caches[-1][0], caches
+
+    def _encoder_backward(self, dH, caches, params):
+        """Gradients for hidden layers given dL/d(last hidden activation)."""
+        grads = [[np.zeros_like(W), np.zeros_like(b)] for W, b in params]
+        dA = dH
+        for li in range(len(params) - 2, -1, -1):
+            a_prev, z, mask = caches[li]
+            dH_l = dA if mask is None else dA * mask
+            dZ_h = dH_l * (z > 0)
+            W_l, _ = params[li]
+            grads[li][0] = a_prev.T @ dZ_h
+            grads[li][1] = dZ_h.sum(axis=0)
+            if li > 0:
+                dA = dZ_h @ W_l.T
+        return grads
+
+    def _scarf_loss_and_grads(self, V1, V2, params):
+        """Symmetric InfoNCE between two corrupted views (SCARF).
+
+        Embeddings are the L2-normalized last hidden activations; the
+        temperature is ``self.scarf_temp``.  Returns (loss, grads) with
+        grads shaped like ``params`` (output layer grads are zero --
+        pretraining updates the encoder only).
+        """
+        n = len(V1)
+        H1, c1 = self._encoder_forward(V1, params)
+        H2, c2 = self._encoder_forward(V2, params)
+
+        def _norm(H):
+            nrm = np.maximum(np.linalg.norm(H, axis=1, keepdims=True), 1e-12)
+            return H / nrm, nrm
+
+        Z1, n1 = _norm(H1)
+        Z2, n2 = _norm(H2)
+        S = (Z1 @ Z2.T) / self.scarf_temp
+
+        def _row_softmax(A):
+            m = A.max(axis=1, keepdims=True)
+            e = np.exp(A - m)
+            return e / e.sum(axis=1, keepdims=True)
+
+        P = _row_softmax(S)
+        P2 = _row_softmax(S.T)
+        loss = 0.5 * (-float(np.mean(np.log(np.clip(np.diag(P), 1e-12, None))))
+                      - float(np.mean(np.log(np.clip(np.diag(P2), 1e-12, None)))))
+        I = np.eye(n, dtype=S.dtype)
+        dS = 0.5 * ((P - I) + (P2 - I).T) / n      # dL/dS
+        dSim = dS / self.scarf_temp                # S = sim / temp
+        dZ1 = dSim @ Z2
+        dZ2 = dSim.T @ Z1
+
+        def _through_norm(dZ, Z, nrm):
+            return (dZ - Z * np.sum(Z * dZ, axis=1, keepdims=True)) / nrm
+
+        g1 = self._encoder_backward(_through_norm(dZ1, Z1, n1), c1, params)
+        g2 = self._encoder_backward(_through_norm(dZ2, Z2, n2), c2, params)
+        grads = [[g1[li][0] + g2[li][0], g1[li][1] + g2[li][1]]
+                 for li in range(len(params))]
+        return loss, grads
+
+    def _scarf_corrupt(self, Xb, Xall, rng):
+        mask = rng.random(Xb.shape) < self.scarf_rho
+        idx = rng.integers(0, len(Xall), size=Xb.shape)
+        donors = Xall[idx, np.arange(Xb.shape[1])[None, :]]
+        return np.where(mask, donors, Xb).astype(Xb.dtype, copy=False)
+
+    def _scarf_pretrain(self, X_tr, params, rng):
+        """Contrastive pretraining of the encoder (hidden layers only)."""
+        m_adam = [[np.zeros_like(W), np.zeros_like(b)] for W, b in params[:-1]]
+        v_adam = [[np.zeros_like(W), np.zeros_like(b)] for W, b in params[:-1]]
+        beta1, beta2, eps = 0.9, 0.999, 1e-8
+        step = 0
+        self.scarf_loss_history_ = []
+        for epoch in range(self.scarf_epochs):
+            # 3x base LR: pretraining runs few epochs at our scale
+            # (hundreds of steps/epoch on real data), InfoNCE needs
+            # larger effective steps than supervised fine-tuning.
+            lr = 3.0 * self.learning_rate * (self.min_lr_ratio + 0.5
+                                       * (1.0 - self.min_lr_ratio)
+                                       * (1.0 + np.cos(np.pi * epoch
+                                                       / max(self.scarf_epochs, 1))))
+            order = rng.permutation(len(X_tr))
+            ep_loss, nb = 0.0, 0
+            for start in range(0, len(X_tr), self.batch_size):
+                bi = order[start:start + self.batch_size]
+                if len(bi) < 4:
+                    continue
+                V1 = self._scarf_corrupt(X_tr[bi], X_tr, rng)
+                V2 = self._scarf_corrupt(X_tr[bi], X_tr, rng)
+                loss, grads = self._scarf_loss_and_grads(V1, V2, params)
+                step += 1
+                for li in range(len(params) - 1):
+                    for pi in (0, 1):
+                        g = grads[li][pi]
+                        m_adam[li][pi] = beta1 * m_adam[li][pi] + (1 - beta1) * g
+                        v_adam[li][pi] = beta2 * v_adam[li][pi] + (1 - beta2) * g * g
+                        mh = m_adam[li][pi] / (1 - beta1 ** step)
+                        vh = v_adam[li][pi] / (1 - beta2 ** step)
+                        upd = mh / (np.sqrt(vh) + eps)
+                        if pi == 0:
+                            upd = upd + self.weight_decay * params[li][pi]
+                        params[li][pi] -= (lr * upd).astype(self.dtype)
+                ep_loss += loss; nb += 1
+            self.scarf_loss_history_.append(float(ep_loss / max(nb, 1)))
+        return params
+
     # -- training ----------------------------------------------------------
-    def fit(self, X, y, sample_weight=None):
+    def fit(self, X, y, sample_weight=None, groups=None):
         X = np.asarray(X)
         y = np.asarray(y)
         self.classes_ = np.unique(y)
@@ -180,6 +303,8 @@ class NumpyMLPClassifier:
             X, codes_all = X[keep], codes_all[keep]
             if sample_weight is not None:
                 sample_weight = np.asarray(sample_weight)[keep]
+            if groups is not None:
+                groups = np.asarray(groups)[keep]
 
         self.center_, self.scale_ = self._scale_fit(X)
         Xs_all = self._apply_scale(X)
@@ -197,6 +322,17 @@ class NumpyMLPClassifier:
         if len(va_idx) == 0 or len(tr_idx) == 0:  # degenerate tiny data
             tr_idx, va_idx = np.arange(len(y)), np.arange(len(y))[:0]
         X_tr, y_tr = Xs_all[tr_idx], codes_all[tr_idx]
+
+        # GroupDRO setup (active only if groups given and dro_eta > 0).
+        dro_active = groups is not None and self.dro_eta > 0
+        g_tr = None
+        n_groups = 0
+        if groups is not None:
+            guniq, gcodes_all = np.unique(np.asarray(groups), return_inverse=True)
+            g_tr = np.asarray(gcodes_all).ravel()[tr_idx]
+            n_groups = len(guniq)
+        dro_log_q = np.zeros(n_groups) if dro_active else None
+        self.dro_q_ = None
         X_va, y_va = Xs_all[va_idx], codes_all[va_idx]
 
         # Balanced class weights (from the inner training part).
@@ -209,6 +345,8 @@ class NumpyMLPClassifier:
 
         dims = [X.shape[1], *self.hidden_dims, k]
         params = self._init_params(rng, dims)
+        if self.scarf_epochs > 0:
+            params = self._scarf_pretrain(X_tr, params, rng)
         m_adam = [[np.zeros_like(W), np.zeros_like(b)] for W, b in params]
         v_adam = [[np.zeros_like(W), np.zeros_like(b)] for W, b in params]
         beta1, beta2, eps_adam = 0.9, 0.999, 1e-8
@@ -224,8 +362,29 @@ class NumpyMLPClassifier:
             order = rng.permutation(len(y_tr))
             for start in range(0, len(y_tr), self.batch_size):
                 bi = order[start:start + self.batch_size]
+                w_batch = w_tr[bi]
+                if dro_active:
+                    logits_d, _ = self._forward(X_tr[bi], params,
+                                                  training=False, rng=None)
+                    probs_d = self._softmax(logits_d)
+                    ce_d = -np.log(np.clip(
+                        probs_d[np.arange(len(bi)), y_tr[bi]], 1e-12, None))
+                    gb = g_tr[bi]
+                    gl = np.zeros(n_groups)
+                    present = np.zeros(n_groups, dtype=bool)
+                    for g in range(n_groups):
+                        m = gb == g
+                        if m.any():
+                            gl[g] = float(ce_d[m].mean()); present[g] = True
+                    dro_log_q[present] += self.dro_eta * gl[present]
+                    dro_log_q -= dro_log_q.max()
+                    q = np.exp(dro_log_q); q /= q.sum()
+                    self.dro_q_ = q.copy()
+                    denom = np.zeros(n_groups)
+                    np.add.at(denom, gb, w_batch)
+                    w_batch = w_batch * q[gb] / np.maximum(denom[gb], 1e-12)
                 _, grads = self._loss_and_grads(
-                    X_tr[bi], y_tr[bi], w_tr[bi], params, rng, training=True)
+                    X_tr[bi], y_tr[bi], w_batch, params, rng, training=True)
                 step += 1
                 for li in range(len(params)):
                     for pi in (0, 1):

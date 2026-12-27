@@ -155,6 +155,8 @@ with `--members` (e.g. `--members lgbm_a,xgboost,adaboost,mlp`):
 | `histgb` | boosting | ✔ | sklearn HistGradientBoosting, 350 iters, lr .06, 31 leaves, L2=1, balanced — no extra dependency |
 | `dlp` | deep learning | ✔ | Deep MLP (256→128) trained in pure numpy (`src/dl.py`): dropout, AdamW, cosine LR, label smoothing, internal early stopping. Exported to the package as numpy weights — server needs no DL framework (torch-sized installs avoided) |
 | `fm` | factorization machine | ✔ | Pairwise interactions via low-rank embeddings (Rendle/DeepFM), pure-numpy Adam training (`src/fm.py`); ships as small float arrays with a closed-form numpy forward — smooth interaction bias decorrelated from the GBDT bloc |
+| `ebm` | additive (GA²M) | opt-in | Cyclic binned boosting (`src/ebm.py`): per-feature shape tables + screened pairwise surfaces, bagged Newton updates with early stopping; ships as lookup tables, row-wise numpy forward. Decorrelated additive bias; opt-in via `--members ...,ebm` (slower cyclic training) |
+| `dlp_scarf` | deep learning | opt-in | `dlp` architecture with SCARF contrastive pretraining (InfoNCE on feature-corrupted views, then fine-tune; `src/dl.py`); same `numpy_mlp` package kind. Opt-in via `--members ...,dlp_scarf` |
 | `lgbm_goss` | boosting (GOSS) | opt-in | LightGBM GOSS one-side sampling, 650 trees |
 | `lgbm_dart` | boosting (DART) | opt-in | LightGBM DART dropout boosting, 350 trees (slower to train) |
 | `random_forest` | bagging | ✔ | RF 120 trees, depth ≤15, min_leaf 10, balanced subsample, ≤100k rows |
@@ -223,7 +225,10 @@ applied as sample weights in step-4 OOF and step-6 final fits
 (docs/DISTRIBUTION_SHIFT.md). Default `none` (plain ERM) — the
 DomainBed/TableShift evidence is that tuned ERM GBDTs are the tabular
 frontier under shift, so this is a validated opt-in A/B, judged by
-regime-grouped meta-CV, not a new default;
+regime-grouped meta-CV, not a new default. Mode `dro` additionally
+runs true exponentiated-gradient GroupDRO inside the gradient-trained
+members (`dlp`/`fm`, `--shift-dro-eta`) over the pseudo-regime groups,
+while other members receive the balance weights;
 grouped voting is the robust middle ground (a correlated GBDT bloc
 cannot outvote the DL/linear families by sheer headcount). Having
 "multiple ensembles" helps exactly when member errors are

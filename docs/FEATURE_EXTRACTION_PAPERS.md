@@ -31,30 +31,44 @@ Label-distribution change correlates strongly with the shift gap.
 Implication: keep the GBDT-centric ensemble; invest in validation
 (regime-grouped CV), calibration and threshold setting -- which this
 project already does (member temperatures, OOF-tuned class offsets)
--- rather than in adversarial/DRO machinery. Group-DRO over our
-regime clusters remains a possible future experiment for the DL
-member, with weak prior evidence.
+-- rather than in adversarial/DRO machinery. (A GroupDRO mode for
+the DL/FM members was later implemented as an opt-in and A/B-tested
+against grouped CV; see below.)
 
-## Deferred (real methods, wrong cost/risk for now)
+## Implemented since: EBM, SCARF-dlp, GroupDRO (all opt-in)
 
-- **EBM / GA^2M** (Nori et al.; InterpretML): cyclic per-feature
-  boosting with FAST-selected pairwise terms. Conceptually close to
-  our eta-squared interaction screening + GBDTs. Reimplementing
-  cyclic boosting (or converting `interpret` EBMs to lookup tables
-  for the package) is a large effort for an uncertain delta over
-  FM + GBDTs. Revisit if FM shows interaction signal the trees miss.
-- **SCARF / VIME self-supervised tabular pretraining**
-  (Bahri et al. 2022; Yoon et al. 2020): corruption-based contrastive/
-  reconstruction pretraining of the encoder, then fine-tune. Package
-  compatible (same MLP weights ship), and strong on OpenML benchmarks
-  -- but it rewrites `dlp` training, needs its own tuning/validation
-  under shift, and the gain over the current dlp is unproven here.
-  Best next DL experiment if time allows.
-- **Rank/quantile (rank-Gauss) row features**: shift-robust in
-  principle, but trees are already per-feature monotone-invariant;
-  only the linear/DL/FM members would benefit, and the change would
-  invalidate the step-2/step-3 checkpoints. Revisit together with
-  other builder changes.
+- **EBM / GA^2M** (`ebm`, src/ebm.py): cyclic binned boosting in pure
+  numpy (per-feature Newton histogram updates, smoothed/shrunk/bagged,
+  early stopping; pairwise 12x12 surfaces screened by residual gain
+  among top main-effect features), chosen over wrapping `interpret`
+  (heavy training-only dependency + fragile extraction; the package
+  ships lookup tables either way). Synthetic checks: interaction data
+  0.696 (vs fast-LGBM 0.757 alone) but shifted-tabular transfer 0.488
+  vs LGBM 0.470 with ~77% prediction agreement -- value is ensemble
+  decorrelation + graceful saturation under shift, hence opt-in.
+- **SCARF pretraining for dlp** (`dlp_scarf`, src/dl.py): InfoNCE
+  between two feature-corrupted views (30% of entries replaced by
+  marginal samples), encoder-only Adam phase then supervised
+  fine-tune; gradients finite-difference verified. Tiny-data check:
+  +0.012 over plain dlp (real-scale pretraining runs ~50x more steps).
+  VIME (mask estimation + reconstruction) skipped -- SCARF is the
+  stronger/simpler of the two for classification here.
+- **GroupDRO over pseudo-regimes** (`--shift-weighting dro`):
+  exponentiated-gradient worst-group weighting inside dlp/fm training
+  (per-batch group losses drive q); other members get balance
+  weights. Synthetic harder-group test: worst-group accuracy
+  dlp 0.412->0.464, fm 0.487->0.530. Still opt-in -- TableShift's
+  prior is weak, grouped meta-CV decides on real data.
+
+## Still deferred
+
+- **Rank/quantile (rank-Gauss) builder features**: trees are already
+  per-feature monotone-invariant; only linear/DL/FM members could
+  benefit, and a builder-level change invalidates step-2/step-3
+  checkpoints and must be mirrored in both feature builders plus the
+  package. Revisit only if grouped CV shows the linear/DL bloc
+  failing per-regime (member-level quantile scaling would then be
+  the cheaper route).
 - **safe-DRFS** (distributionally robust safe screening): elegant
   theory for sparse linear models under covariate shift; our wrapper
   GA + stability considerations already occupy this niche. Reference
