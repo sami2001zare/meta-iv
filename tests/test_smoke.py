@@ -140,6 +140,43 @@ def test_feature_ga_diversity_restart_and_sparse_signal():
     assert "restart-injected" in buf.getvalue()
 
 
+def test_feature_ga_polish_improves_incumbent():
+    """Memetic polish: monotone improvement, cache-safe, deterministic off."""
+    import contextlib
+    import io
+
+    n = 36
+    important = np.arange(6)
+
+    def raw_fitness(mask):
+        found = int(mask[important].sum())
+        extra = int(mask.sum() - found)
+        return 0.55 * (found / len(important)) - 0.012 * extra - 0.0005 * int(mask.sum())
+
+    def run(polish_evals):
+        calls = []
+
+        def fit(mask):
+            calls.append(np.asarray(mask).tobytes())
+            return raw_fitness(mask)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            mask, best_fit, history = optimize_feature_mask(
+                fit, n, seed=123, pop_size=12, generations=6,
+                min_features=1, polish_max_evals=polish_evals)
+        assert len(calls) == len(set(calls))  # cache: no duplicate user fits
+        return mask, best_fit, calls
+
+    mask0, fit0, calls0 = run(0)
+    mask1, fit1, calls1 = run(400)
+    assert fit1 >= fit0 - 1e-12
+    assert raw_fitness(mask1) >= fit1 - 1e-9
+    assert mask1[important].all()
+    assert len(calls1) > len(calls0)  # polish actually spent fits
+    mask0b, fit0b, _ = run(0)
+    assert np.array_equal(mask0, mask0b) and abs(fit0 - fit0b) < 1e-12
+
+
 def test_forest_payload_parity():
     """Manual forest traversal in the package == sklearn predict_proba."""
     import warnings
@@ -804,6 +841,7 @@ ALL = [
     test_package_transform_parity,
     test_ga_weights_improve_oof,
     test_feature_ga_diversity_restart_and_sparse_signal,
+    test_feature_ga_polish_improves_incumbent,
     test_forest_payload_parity,
     test_boosting_bagging_members_parity,
     test_other_algorithms_parity,

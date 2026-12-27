@@ -114,9 +114,13 @@ equivalent, verified to match `ea_sdk.metrics.evaluate` to 1e-9):
    densities, uses tournament size 2 and 1% mutation, caches fitness
    by mask, logs the unique-mask count per generation, and injects
    restart immigrants (incumbent perturbations + fresh sparse/dense
-   masks) after 4 non-improving generations. The workstation preset
+   masks) after 4 non-improving generations. A memetic polish (greedy
+   single-flip hill climbing under the same cached fitness, budget
+   `ga_polish_evals` unique-mask fits, default 150) then refines the
+   incumbent — adopted after equal-budget benchmarking of
+   metaheuristic-FS variants (docs/FEATURE_SELECTION_METAHEURISTICS.md). The workstation preset
    raises the budget to pop=20/gens=20; `--ga-feature-pop`,
-   `--ga-feature-gens` and `--ga-parsimony` override it. The GA
+   `--ga-feature-gens`, `--ga-parsimony` and `--ga-polish-evals` override it. The GA
    fingerprint includes the algorithm version, so old v1 checkpoints
    are recomputed automatically on the next step-3 run.
 2. **Ensemble-weight + class-offset GA** — genes decode to simplex

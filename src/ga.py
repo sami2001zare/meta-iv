@@ -104,13 +104,13 @@ def _run_ga(fitness_fn, dim, *, pop_size, generations, seed, mutate, init_pop=No
 # ----------------------------------------------------------------------
 # 1) Feature-mask GA
 # ----------------------------------------------------------------------
-FEATURE_GA_VERSION = "v2-diversity-restart-cache"
+FEATURE_GA_VERSION = "v3-diversity-restart-cache-polish"
 
 
 def optimize_feature_mask(fitness_fn, n_features, *, seed=42, pop_size=14,
                           generations=14, init_keep_prob=0.75, min_features=10,
                           mutation_rate=0.01, stagnation_limit=4,
-                          tournament_size=2):
+                          polish_max_evals: int = 0, tournament_size=2):
     """Binary feature-mask GA with diversity safeguards.
 
     The previous version used a small population, tournament size 3,
@@ -125,7 +125,10 @@ def optimize_feature_mask(fitness_fn, n_features, *, seed=42, pop_size=14,
       generations: perturbations of the incumbent at several flip rates
       plus fresh sparse/dense random masks;
     * logs the number of unique masks each generation so premature
-      convergence is visible instead of inferred from a flat best curve.
+      convergence is visible instead of inferred from a flat best curve;
+    * optional memetic polish (``polish_max_evals``): greedy single-flip
+      hill climbing from the GA incumbent under the same cached fitness
+      (benchmark-validated; see docs/FEATURE_SELECTION_METAHEURISTICS.md).
     """
     rng = np.random.default_rng(seed + 777)
     dim = int(n_features)
@@ -194,6 +197,26 @@ def optimize_feature_mask(fitness_fn, n_features, *, seed=42, pop_size=14,
     if int(mask.sum()) < min_features:
         off = np.where(~mask)[0]
         mask[rng.choice(off, size=min_features - int(mask.sum()), replace=False)] = True
+    if polish_max_evals and int(polish_max_evals) > 0:
+        # Memetic polish: greedy single-flip hill climbing from the
+        # incumbent under the same cached fitness.  Only strict
+        # improvements are accepted, so the result is never worse
+        # than the pure-GA mask; the budget counts unique-mask fits.
+        cache0 = len(cache)
+        improved = True
+        while improved and len(cache) - cache0 < int(polish_max_evals):
+            improved = False
+            for j in rng.permutation(dim):
+                if len(cache) - cache0 >= int(polish_max_evals):
+                    break
+                if mask[j] and int(mask.sum()) <= min_features:
+                    continue
+                cand = mask.copy()
+                cand[j] = ~cand[j]
+                s = float(wrapped(cand.astype(np.float64)))
+                if s > best_fit + 1e-9:
+                    mask, best_fit, improved = cand, s, True
+        history = list(history) + [float(best_fit)]
     return mask, best_fit, history
 
 

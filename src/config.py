@@ -37,6 +37,7 @@ class TrainConfig:
     ga_feature_pop: int = 14
     ga_feature_gens: int = 14
     ga_parsimony: float = 2e-5  # subtract per selected feature in proxy fitness
+    ga_polish_evals: int = 150  # memetic polish budget (unique-mask fits) after the feature GA
     ga_eval_train_rows: int = 50_000
     ga_eval_val_rows: int = 20_000
     ga_min_features: int = 20

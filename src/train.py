@@ -484,6 +484,8 @@ def main():
                     help="feature-GA generations (default: preset-dependent)")
     ap.add_argument("--ga-parsimony", type=float, default=None,
                     help="proxy-fitness penalty per selected feature")
+    ap.add_argument("--ga-polish-evals", type=int, default=None,
+                    help="memetic polish budget: unique-mask proxy fits after the GA (0=off)")
     ap.add_argument("--no-ga-weights", action="store_true")
     ap.add_argument("--drop-extreme-rows", action="store_true")
     ap.add_argument("--isolation-filter", action="store_true")
@@ -518,6 +520,8 @@ def main():
         cfg.ga_feature_gens = int(args.ga_feature_gens)
     if args.ga_parsimony is not None:
         cfg.ga_parsimony = float(args.ga_parsimony)
+    if args.ga_polish_evals is not None:
+        cfg.ga_polish_evals = int(args.ga_polish_evals)
     if args.max_submission_mb is not None:
         cfg.max_submission_mb = float(args.max_submission_mb)
     t_start = time.time()
@@ -627,7 +631,8 @@ def main():
         mask, ga_fit, ga_hist = optimize_feature_mask(
             ga_fitness, X_tr_cand.shape[1], seed=cfg.seed,
             pop_size=cfg.ga_feature_pop, generations=cfg.ga_feature_gens,
-            min_features=min(cfg.ga_min_features, X_tr_cand.shape[1]))
+            min_features=min(cfg.ga_min_features, X_tr_cand.shape[1]),
+            polish_max_evals=cfg.ga_polish_evals)
         selected_idx = np.where(mask)[0]
         summary["feature_selection"] = {
             "method": f"GA binary mask ({FEATURE_GA_VERSION}), fast-LGBM proxy fitness",

@@ -105,6 +105,8 @@ def build_cfg(args) -> TrainConfig:
         cfg.ga_feature_gens = int(args.ga_feature_gens)
     if getattr(args, "ga_parsimony", None) is not None:
         cfg.ga_parsimony = float(args.ga_parsimony)
+    if getattr(args, "ga_polish_evals", None) is not None:
+        cfg.ga_polish_evals = int(args.ga_polish_evals)
     if getattr(args, "max_submission_mb", None) is not None:
         cfg.max_submission_mb = float(args.max_submission_mb)
     return cfg
@@ -128,6 +130,8 @@ def add_common_arguments(parser):
                         help="feature-GA generations (default: preset-dependent)")
     parser.add_argument("--ga-parsimony", type=float, default=None,
                         help="proxy-fitness penalty per selected feature")
+    parser.add_argument("--ga-polish-evals", type=int, default=None,
+                        help="memetic polish budget: unique-mask proxy fits after the GA (0=off)")
     parser.add_argument("--no-ga-weights", action="store_true")
     parser.add_argument("--drop-extreme-rows", action="store_true")
     parser.add_argument("--isolation-filter", action="store_true")
@@ -312,6 +316,7 @@ def _ga_fingerprint(meta_fp, cfg) -> str:
         "meta": meta_fp, "skip": cfg.skip_ga_features,
         "pop": cfg.ga_feature_pop, "gens": cfg.ga_feature_gens,
         "parsimony": cfg.ga_parsimony, "algorithm": FEATURE_GA_VERSION,
+        "polish_evals": cfg.ga_polish_evals,
         "eval_train_rows": cfg.ga_eval_train_rows,
         "eval_val_rows": cfg.ga_eval_val_rows,
         "min_features": cfg.ga_min_features, "seed": cfg.seed,
@@ -375,7 +380,8 @@ def stage_select(args) -> dict:
         mask, ga_fit, ga_hist = optimize_feature_mask(
             fitness, X_cand.shape[1], seed=cfg.seed,
             pop_size=cfg.ga_feature_pop, generations=cfg.ga_feature_gens,
-            min_features=min(cfg.ga_min_features, X_cand.shape[1]))
+            min_features=min(cfg.ga_min_features, X_cand.shape[1]),
+            polish_max_evals=cfg.ga_polish_evals)
         selected_idx = np.where(mask)[0]
         sel = {
             "meta_fingerprint": meta["fingerprint"], "ga_fingerprint": ga_fp,
