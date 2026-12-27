@@ -251,7 +251,7 @@ def test_other_algorithms_parity():
     spec.loader.exec_module(mod)
     m = mod.Model.__new__(mod.Model)
     _members = ["xgboost", "histgb", "lgbm_goss", "lgbm_dart",
-                "adaboost", "gnb", "mlp", "centroid_knn"]
+                "adaboost", "gnb", "mlp", "centroid_knn", "fm"]
     if importlib.util.find_spec("catboost") is not None:
         _members.append("catboost")
     for name in _members:
@@ -395,6 +395,47 @@ def test_tabicl_distilled_student_parity_and_no_teacher_shipped():
             sys.modules.pop("tabicl", None)
         else:
             sys.modules["tabicl"] = _old
+
+
+def test_fm_interaction_learning_and_parity():
+    """FM member: learns pairwise interactions; package parity <1e-6."""
+    import warnings
+    warnings.filterwarnings("ignore")
+    from src.models import MEMBER_NAMES, make_member, predict_proba_aligned
+    from src.scoring_fast import LABELS as _LABELS, fast_score as _fs
+    from src.train import convert_member
+
+    rng = np.random.default_rng(3)
+    n, d = 6000, 30
+    X = rng.normal(size=(n, d))
+    s0 = X[:, 0] * X[:, 1] - X[:, 2] + 0.7 * X[:, 3] * X[:, 4]
+    s1 = X[:, 2] * X[:, 5] + X[:, 1] - 0.7 * X[:, 0] * X[:, 3]
+    s2 = -X[:, 0] * X[:, 1] + X[:, 4] * X[:, 5] - X[:, 2]
+    S = np.vstack([s0, s1, s2]).T + rng.normal(size=(n, 3)) * 0.8
+    y = np.array(_LABELS)[np.argmax(S, axis=1)]
+    tr, te = slice(0, 4500), slice(4500, 6000)
+
+    est = make_member("fm", seed=3, n_jobs=2, level="fast")
+    est.fit(X[tr], y[tr])
+    assert est.loss_history_[-1] < est.loss_history_[0]  # val CE improves
+    pred = np.array(_LABELS)[np.argmax(est.predict_proba(X[te]), axis=1)]
+    sc = _fs(y[te], pred)["score"]
+    const = _fs(y[te], np.zeros(1500, dtype=int))["score"]
+    assert sc > const + 0.05, (sc, const)
+    assert "fm" in MEMBER_NAMES  # default roster member
+
+    name, kind, payload, cidx = convert_member("fm", est)
+    assert kind == "fm" and set(payload) == {"b", "W", "V", "center", "scale"}
+    spec = importlib.util.spec_from_file_location(
+        "pkg_model_fm", ROOT / "submission/model.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    m = mod.Model.__new__(mod.Model)
+    outs = np.array([m._member_probs(kind, payload, cidx,
+                                     X[4500 + i:4501 + i])[0] for i in range(100)])
+    ref = predict_proba_aligned(est, X[4500:4600])
+    print(f"  fm maxdiff={np.max(np.abs(outs - ref)):.2e} score={sc:.4f} const={const:.4f}")
+    assert np.max(np.abs(outs - ref)) < 1e-6
 
 
 def test_dl_gradient_check_and_parity():
@@ -848,6 +889,7 @@ ALL = [
     test_tabpfn_distilled_student_parity_and_no_teacher_shipped,
     test_tabicl_distilled_student_parity_and_no_teacher_shipped,
     test_dl_gradient_check_and_parity,
+    test_fm_interaction_learning_and_parity,
     test_temperature_scaling_improves_nll,
     test_pair_screening_planted_interaction,
     test_combiner_framework_and_package_parity,

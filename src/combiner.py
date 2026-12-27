@@ -54,7 +54,7 @@ FAMILIES = {
     "boosting": ["lgbm_a", "lgbm_b", "lgbm_bagged", "lgbm_ms", "lgbm_goss", "lgbm_dart",
                  "xgboost", "histgb", "adaboost", "catboost"],
     "bagging": ["random_forest", "extratrees"],
-    "linear": ["logreg", "lda", "gnb"],
+    "linear": ["logreg", "lda", "gnb", "fm"],
     "dl": ["dlp", "mlp"],
     "neighbourhood": ["centroid_knn"],
     "distilled": ["tabpfn", "tabicl"],

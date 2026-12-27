@@ -208,6 +208,22 @@ class Model:
             counts[i] = np.bincount(row, minlength=n_classes)
         return (counts + 1.0) / (k + n_classes)
 
+    def _fm_probs(self, payload, X):
+        """Factorization Machine forward pass (Rendle identity)."""
+        center = np.asarray(payload["center"], dtype=np.float64)
+        scale = np.asarray(payload["scale"], dtype=np.float64)
+        Z = (np.asarray(X, dtype=np.float64) - center) / scale
+        Z = np.clip(np.nan_to_num(Z, nan=0.0, posinf=0.0, neginf=0.0), -8.0, 8.0)
+        W = np.asarray(payload["W"], dtype=np.float64)
+        V = np.asarray(payload["V"], dtype=np.float64)
+        b = np.asarray(payload["b"], dtype=np.float64)
+        S = np.einsum("ni,cif->ncf", Z, V)
+        Q = np.einsum("ni,cif->ncf", Z * Z, V * V)
+        logits = Z @ W.T + b + 0.5 * np.sum(S * S - Q, axis=2)
+        logits = logits - logits.max(axis=1, keepdims=True)
+        e = np.exp(logits)
+        return e / e.sum(axis=1, keepdims=True)
+
     def _member_probs(self, kind, payload, class_idx, X):
         if kind == "booster":
             proba = np.asarray(payload.predict(X), dtype=np.float64)
@@ -241,6 +257,8 @@ class Model:
             proba = self._centroid_knn_probs(payload, X)
         elif kind == "numpy_mlp":
             proba = self._numpy_mlp_probs(payload, X)
+        elif kind == "fm":
+            proba = self._fm_probs(payload, X)
         elif kind == "forest":
             proba = self._forest_probs(payload, X[0].astype(np.float64))
         elif kind == "adaboost":

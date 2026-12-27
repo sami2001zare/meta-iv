@@ -72,7 +72,7 @@ from sklearn.tree import DecisionTreeClassifier
 
 LABELS = [-1, 0, 1]
 # Default ensemble (see module docstring for opt-in members).
-MEMBER_NAMES = ["lgbm_a", "lgbm_b", "lgbm_bagged", "lgbm_ms", "xgboost", "histgb", "dlp",
+MEMBER_NAMES = ["lgbm_a", "lgbm_b", "lgbm_bagged", "lgbm_ms", "xgboost", "histgb", "dlp", "fm",
                 "random_forest", "extratrees", "logreg", "lda", "centroid_knn"]
 OPTIONAL_MEMBERS = ["lgbm_goss", "lgbm_dart", "adaboost", "mlp", "gnb", "catboost",
                     "tabpfn", "tabicl"]
@@ -381,6 +381,20 @@ def make_dlp(seed=42, n_jobs=2, level="full"):
         batch_size=512, max_train_rows=None, seed=seed + 444)
 
 
+def make_fm(seed=42, n_jobs=2, level="full"):
+    """Factorization Machine: pairwise interactions via low-rank
+    embeddings, pure numpy (src/fm.py).  Smooth interaction bias that
+    decorrelates from the GBDT bloc; ships as small float arrays."""
+    from src.fm import FactorizationMachineClassifier
+    if level == "fast":
+        return FactorizationMachineClassifier(
+            n_factors=8, epochs=14, patience=4, batch_size=1024,
+            max_train_rows=40_000, seed=seed + 707)
+    return FactorizationMachineClassifier(
+        n_factors=16, epochs=28, patience=6, batch_size=1024,
+        max_train_rows=None, seed=seed + 707)
+
+
 def make_catboost(seed=42, n_jobs=2, level="full"):
     """CatBoost (oblivious trees) -- opt-in heavyweight GBDT.
 
@@ -543,6 +557,7 @@ BUILDERS = {
     "gnb": make_gnb,
     "mlp": make_mlp,
     "dlp": make_dlp,
+    "fm": make_fm,
     "catboost": make_catboost,
     "centroid_knn": make_centroid_knn,
     "tabpfn": make_tabpfn,

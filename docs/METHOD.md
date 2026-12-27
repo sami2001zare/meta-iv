@@ -154,6 +154,7 @@ with `--members` (e.g. `--members lgbm_a,xgboost,adaboost,mlp`):
 | `xgboost` | boosting | ✔ | XGBoost hist, 500 trees, depth 7, lr .05, λ=2 α=.05, balanced sample weights (labels internally encoded 0..K-1) |
 | `histgb` | boosting | ✔ | sklearn HistGradientBoosting, 350 iters, lr .06, 31 leaves, L2=1, balanced — no extra dependency |
 | `dlp` | deep learning | ✔ | Deep MLP (256→128) trained in pure numpy (`src/dl.py`): dropout, AdamW, cosine LR, label smoothing, internal early stopping. Exported to the package as numpy weights — server needs no DL framework (torch-sized installs avoided) |
+| `fm` | factorization machine | ✔ | Pairwise interactions via low-rank embeddings (Rendle/DeepFM), pure-numpy Adam training (`src/fm.py`); ships as small float arrays with a closed-form numpy forward — smooth interaction bias decorrelated from the GBDT bloc |
 | `lgbm_goss` | boosting (GOSS) | opt-in | LightGBM GOSS one-side sampling, 650 trees |
 | `lgbm_dart` | boosting (DART) | opt-in | LightGBM DART dropout boosting, 350 trees (slower to train) |
 | `random_forest` | bagging | ✔ | RF 120 trees, depth ≤15, min_leaf 10, balanced subsample, ≤100k rows |

@@ -225,6 +225,14 @@ def convert_member(name, est):
                    "center": np.asarray(est.center_, dtype=np.float32),
                    "scale": np.asarray(est.scale_, dtype=np.float32)}
         return (name, "numpy_mlp", payload, member_class_idx(est))
+    if name == "fm":
+        # Factorization Machine: closed-form numpy forward in the package.
+        payload = {"b": np.asarray(est.b_, dtype=np.float64),
+                   "W": np.asarray(est.W_, dtype=np.float64),
+                   "V": np.asarray(est.V_, dtype=np.float64),
+                   "center": np.asarray(est.center_, dtype=np.float64),
+                   "scale": np.asarray(est.scale_, dtype=np.float64)}
+        return (name, "fm", payload, member_class_idx(est))
     if name in ("random_forest", "extratrees"):
         return (name, "forest", _forest_payload(est), member_class_idx(est))
     # histgb, logreg, lda, gnb, mlp: plain sklearn estimators/pipelines.
