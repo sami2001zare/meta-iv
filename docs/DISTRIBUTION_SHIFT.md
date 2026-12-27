@@ -53,7 +53,7 @@ now implement as an opt-in (`--shift-weighting`, below).
 | Time series | temporal DA/DG papers | **Reject.** No series/timestamps survive shuffling; nothing to align windows over. |
 | Graph / text / video / speech / RecSys / federated / fairness | — | **Reject** (modality/task mismatch). |
 | Detection (OOD/anomaly) | energy scores, memory banks... | **Defer.** Per-row OOD gating (downweight the GBDT bloc far from training regimes) is package-feasible (centroid distances already computed by `centroid_knn`), but unvalidated; revisit only if regime-grouped CV shows per-regime failures. |
-| Tabular (repo's own section) | C-Mixup (regression), Distribution-Informed NN (regression) | **Defer/reject.** C-Mixup is formulated for regression; its classification cousin (same-class mixup for `dlp`/`fm`) is the next DL experiment, not a shiftnn fix. |
+| Tabular (repo's own section) | C-Mixup (regression), Distribution-Informed NN (regression) | **Defer/reject.** C-Mixup is formulated for regression; its classification cousin (same-class mixup for `dlp`/`fm`) is the next DL experiment, not a shift fix. |
 | Learning strategy | meta-learning (MLDG, OOD-MAML), dynamic sparsity | **Reject.** Episodic meta-training needs many labeled tasks/domains; we have one task with pseudo-regimes. |
 
 ## Synthetic benchmark (scripts/benchmark_distribution_shift.py, seed 7)
