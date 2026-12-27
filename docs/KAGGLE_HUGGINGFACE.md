@@ -152,3 +152,50 @@ https://www.kaggle.com/competitions/playground-series-s6e2/writeups/1st-place-so
 https://www.kaggle.com/competitions/playground-series-s6e4/writeups/12th-place-solution-stacked-ensemble-with-ordered
 ; Caruana-style greedy ensembling described in
 https://gdmarmerola.github.io/my-first-kaggle-competition/ .
+
+## Feature-engineering libraries & a second teacher (2026-12-26)
+
+Follow-up sweep focused on feature engineering (FE) and model
+creation offerings, judged against this project's hard constraints:
+single flat all-numeric table, one-row-at-a-time server calls (every
+feature must be row-wise computable), 50 MB package, regime shift.
+
+- **TabICL — adopted (opt-in `tabicl` member).** Open tabular
+  foundation model (column-then-row attention + in-context learning),
+  clean sklearn API, permissive licence, strong TabArena results.
+  Same shipping problem as TabPFN, same solution: offline teacher
+  distilled into a deployable HistGB student (`src/tabicl_teacher.py`,
+  pinned `tabicl==2.2.1` in the training envs only). Its different
+  architecture/pretraining decorrelates its errors from TabPFN's --
+  exactly the diversity the combiner exploits.
+- **skrub `TableVectorizer` — evaluated, not adopted.** Built for
+  heterogeneous/dirty tables (categoricals, dates, text, string
+  encoders). On an all-numeric table it reduces to passthrough +
+  imputation/scaling, which `RowFeatureBuilder` already does with
+  clipping, missing indicators, signed-log and screened
+  interactions tailored to the serving contract. Nothing to gain.
+- **featuretools (Deep Feature Synthesis) — rejected.** Its power is
+  relational aggregations over related rows (customer -> loans ->
+  payments). Those features are not row-wise computable: at serving
+  time the package receives one isolated row, so every aggregation
+  feature is undefined. Single-table transforms overlap our
+  screened interactions.
+- **tsfresh — rejected.** Extracts per-*series* features (rolling
+  windows, spectra) from ordered sequences. Our rows are shuffled
+  single observations; there is no series to summarise.
+- **autofeat — rejected/deferred.** Symbolic expansion (+, -, *,
+  ratios, transforms) with L1 selection, aimed at linear models; on
+  117 columns the candidate space explodes and its operators largely
+  overlap our eta-squared-screened interactions. Classical
+  row-wise FE (row aggregates/ranks) remains the cheaper lever if
+  an A/B ever justifies it.
+- **TPOT / auto-sklearn / AutoML generally — rejected** for the same
+  reason as AutoGluon earlier: searched pipelines cannot be shipped
+  inside the fixed package format/latency budget, and our ensemble
+  + grouped meta-CV already covers the selection role.
+
+Sources: TabICL docs/repo https://tabicl.readthedocs.io/en/latest/ ,
+https://pypi.org/project/tabicl/ ; skrub embedding study
+https://arxiv.org/html/2511.14276v1 ; featuretools/DFS and autofeat
+characterisations in https://link.springer.com/chapter/10.1007/978-3-030-43823-4_10
+and https://dev.to/salmank/enhancing-machine-learning-models-a-deep-dive-into-feature-engineering-2dh7 .

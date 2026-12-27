@@ -161,6 +161,7 @@ with `--members` (e.g. `--members lgbm_a,xgboost,adaboost,mlp`):
 | `mlp` | neural net | opt-in | MLP (128,) on RobustScaler pipeline, row subsample |
 | `centroid_knn` | neighbourhood | ✔ | Robust-scaled prototype kNN (≤4000 prototypes, k=25, Laplace-smoothed class fractions) — Kaggle-style neighbourhood signal fitted inside each fold; prototypes stored in the package |
 | `tabpfn` | distilled foundation | opt-in | TabPFN teacher (in-context, training-machine only) distilled into a deployable multi-output HistGB student trained on teacher probs for non-context rows; only the student ships (`src/tabpfn_teacher.py`) — the teacher/torch runtime never enter the package (install: `tabpfn==10.5.0` pinned in `environment.yml`/`requirements-training.txt`, training-only) |
+| `tabicl` | distilled foundation (2nd teacher) | opt-in | TabICL teacher (in-context, training-machine only) distilled into the same deployable HistGB student; diverse second foundation-model signal next to TabPFN (`src/tabicl_teacher.py`) |
 
 CatBoost was considered and omitted: it mainly shines on categorical
 features (we have none) and adds a heavy install for the 30-minute

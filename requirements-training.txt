@@ -25,3 +25,6 @@ jsonschema==4.26.0
 # wheel first to save disk).  Deliberately NOT in
 # submission/requirements.txt: the teacher/runtime never ship.
 tabpfn==10.5.0
+# Optional second training-only teacher (TabICL, distilled like TabPFN;
+# also pulls torch, never shipped).
+tabicl==2.2.1

@@ -57,7 +57,7 @@ FAMILIES = {
     "linear": ["logreg", "lda", "gnb"],
     "dl": ["dlp", "mlp"],
     "neighbourhood": ["centroid_knn"],
-    "distilled": ["tabpfn"],
+    "distilled": ["tabpfn", "tabicl"],
 }
 COMBINER_KINDS = ["ga_voting", "greedy_voting", "grouped_voting",
                   "stacking_lr", "stacking_lgbm"]

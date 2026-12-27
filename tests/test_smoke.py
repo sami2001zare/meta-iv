@@ -295,6 +295,71 @@ def test_tabpfn_distilled_student_parity_and_no_teacher_shipped():
             sys.modules["tabpfn"] = _old
 
 
+def test_tabicl_distilled_student_parity_and_no_teacher_shipped():
+    """TabICL teacher stays offline; only its distilled student ships."""
+    import types
+    from src.models import MEMBER_NAMES, OPTIONAL_MEMBERS, make_member
+    from src.scoring_fast import LABELS as _LABELS, fast_score as _fs
+    from src.train import convert_member
+
+    class _FakeTabICL:
+        def fit(self, X, y):
+            X = np.asarray(X, dtype=np.float64)
+            y = np.asarray(y)
+            self.classes_ = np.unique(y)
+            self.centroids_ = np.vstack([X[y == c].mean(axis=0) for c in self.classes_])
+            return self
+
+        def predict_proba(self, X):
+            X = np.asarray(X, dtype=np.float64)
+            d = ((X[:, None, :] - self.centroids_[None, :, :]) ** 2).sum(axis=2)
+            e = np.exp(-(d - d.min(axis=1, keepdims=True)) / (np.median(d) + 1e-9))
+            return e / e.sum(axis=1, keepdims=True)
+
+    fake = types.ModuleType("tabicl")
+    fake.TabICLClassifier = _FakeTabICL
+    _old = sys.modules.get("tabicl")
+    sys.modules["tabicl"] = fake
+    try:
+        df = make_synthetic(n=3000, p=16, seed=41)
+        cols = [c for c in df.columns if c != "label"]
+        Xraw = df[cols].to_numpy(dtype=np.float32)
+        yy = df["label"].to_numpy()
+        b = RowFeatureBuilder(n_interaction_pairs=0, use_interactions=False)
+        b.fit(Xraw, yy, feature_names=cols)
+        Z = b.transform(Xraw)
+        cut = int(0.8 * len(yy))
+        est = make_member("tabicl", seed=3, n_jobs=2, level="fast")
+        est.fit(Z[:cut], yy[:cut])
+
+        stud = est.student_predict_proba(Z[cut:])
+        sc = _fs(yy[cut:], np.array(_LABELS)[np.argmax(stud, axis=1)])["score"]
+        const = _fs(yy[cut:], np.zeros(len(yy) - cut, dtype=int))["score"]
+        assert sc > const + 0.02, (sc, const)
+
+        name, kind, payload, cidx = convert_member("tabicl", est)
+        assert kind == "tabpfn_distilled"
+        assert set(payload) == {"student"}  # no teacher/context shipped
+
+        spec = importlib.util.spec_from_file_location(
+            "pkg_model_tabicl", ROOT / "submission/model.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        m = mod.Model.__new__(mod.Model)
+        outs = np.array([m._member_probs(kind, payload, cidx, Z[cut + i:cut + i + 1])[0]
+                         for i in range(100)])
+        ref = est.student_predict_proba(Z[cut:cut + 100])
+        assert np.max(np.abs(outs - ref)) < 1e-6
+
+        assert "tabicl" in OPTIONAL_MEMBERS and "tabicl" not in MEMBER_NAMES
+        assert "centroid_knn" in MEMBER_NAMES
+    finally:
+        if _old is None:
+            sys.modules.pop("tabicl", None)
+        else:
+            sys.modules["tabicl"] = _old
+
+
 def test_dl_gradient_check_and_parity():
     """DL: analytic gradients == finite differences; package == estimator."""
     import warnings
@@ -743,6 +808,7 @@ ALL = [
     test_boosting_bagging_members_parity,
     test_other_algorithms_parity,
     test_tabpfn_distilled_student_parity_and_no_teacher_shipped,
+    test_tabicl_distilled_student_parity_and_no_teacher_shipped,
     test_dl_gradient_check_and_parity,
     test_temperature_scaling_improves_nll,
     test_pair_screening_planted_interaction,

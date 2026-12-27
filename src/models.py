@@ -75,11 +75,11 @@ LABELS = [-1, 0, 1]
 MEMBER_NAMES = ["lgbm_a", "lgbm_b", "lgbm_bagged", "lgbm_ms", "xgboost", "histgb", "dlp",
                 "random_forest", "extratrees", "logreg", "lda", "centroid_knn"]
 OPTIONAL_MEMBERS = ["lgbm_goss", "lgbm_dart", "adaboost", "mlp", "gnb", "catboost",
-                    "tabpfn"]
+                    "tabpfn", "tabicl"]
 ALL_MEMBERS = MEMBER_NAMES + OPTIONAL_MEMBERS
 # Members trained on a stratified row subsample (fit_member handles cap).
 SUBSAMPLE_MEMBERS = ("random_forest", "extratrees", "adaboost", "mlp", "centroid_knn",
-                     "tabpfn")
+                     "tabpfn", "tabicl")
 
 
 def make_lgbm_a(seed=42, n_jobs=2, level="full"):
@@ -511,6 +511,21 @@ def make_tabpfn(seed=42, n_jobs=2, level="full"):
                                      student_iters=250, seed=seed + 7777)
 
 
+def make_tabicl(seed=42, n_jobs=2, level="full"):
+    """TabICL teacher distilled to a deployable student (opt-in, training-only teacher).
+
+    See src/tabicl_teacher.py: a second, diverse foundation-model
+    teacher next to TabPFN; the package ships the HistGB student.
+    Requires `pip install tabicl` locally.
+    """
+    from src.tabicl_teacher import TabICLDistilledClassifier
+    if level == "fast":
+        return TabICLDistilledClassifier(max_context_rows=3000, distill_rows=15000,
+                                         student_iters=150, seed=seed + 8888)
+    return TabICLDistilledClassifier(max_context_rows=8000, distill_rows=40000,
+                                     student_iters=250, seed=seed + 8888)
+
+
 BUILDERS = {
     "lgbm_a": make_lgbm_a,
     "lgbm_b": make_lgbm_b,
@@ -531,6 +546,7 @@ BUILDERS = {
     "catboost": make_catboost,
     "centroid_knn": make_centroid_knn,
     "tabpfn": make_tabpfn,
+    "tabicl": make_tabicl,
 }
 
 

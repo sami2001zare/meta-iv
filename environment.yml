@@ -34,3 +34,6 @@ dependencies:
       # member (only its student ships; pulls torch -- never added
       # to submission/requirements.txt).
       - tabpfn==10.5.0
+      # Optional second training-only teacher (TabICL distilled student
+      # ships; same never-ship-the-teacher rule as TabPFN).
+      - tabicl==2.2.1
