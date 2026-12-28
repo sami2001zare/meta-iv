@@ -184,3 +184,18 @@ Caveat: synthetic data only; the real-data verdict requires
 - No code changed in Checkpoint A/B. Next: user runs B1 locally; B2 arms
   run locally under the frozen protocol; analysis + any default change
   only after criteria + approval.
+
+## Phase 1 investigation report (delivered, awaiting Phase-2 authorisation)
+
+`docs/PHASE1_INVESTIGATION_REPORT.md` (597 lines) is the consolidated Phase-1
+record: architecture map, traced data flow, per-algorithm audit (metric, eta^2
+pair screen, GA v3 + weights GA, 13 default members + opt-ins, temperatures,
+5 combiners, offsets, pseudo-regimes, shift weighting), validation/leakage
+audit (10 findings F1–F10; no holdout label leakage found — the core problem is
+validation–deployment mismatch), shift analysis, weakness register W1–W17,
+13 ranked research opportunities, Phases 2–6 roadmap, resource gaps, and
+blocking questions Q1–Q10. Headline judgements: exact-metric optimisation
+everywhere is a strength; default validation is same-mixture (F1) and GA
+fitness winner's-curse (F2) are the top methodological exposures; no real-data
+measurement exists yet (parquet is an LFS pointer in the sandbox). No code was
+changed for the report.
