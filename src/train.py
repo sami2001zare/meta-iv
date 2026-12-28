@@ -51,6 +51,7 @@ from src.calibration import fit_temperatures, temper_member_probs, temper_probs 
 from src.combiner import apply_combiner, choose_combiner, equal_voting_spec, evaluate_combiners, expanded_weights, fit_combiner, regime_groups, with_tuned_offsets  # noqa: E402
 from src.config import TrainConfig  # noqa: E402
 from src.shift import compute_shift_groups, compute_shift_weights  # noqa: E402
+from src.validation import grouped_kfold_splits, shrink_offsets, shrink_weights  # noqa: E402
 from src.disagreement import disagreement_report, format_markdown  # noqa: E402
 from src.eda import write_eda  # noqa: E402
 from src.features import RowFeatureBuilder  # noqa: E402
@@ -550,6 +551,20 @@ def main():
                     help="workstation = all cores + larger caps (i9/32GB); server = 2-core budget")
     ap.add_argument("--max-submission-mb", type=float, default=None,
                     help="hard cap for the final submission ZIP (default: 50 MB)")
+    ap.add_argument("--shift-weighting", choices=["none", "balance", "jtt", "dro"],
+                    default="none", help="distribution-shift sample weighting")
+    ap.add_argument("--shift-upweight", type=float, default=None,
+                    help="JTT error-row upweight factor (default: 8)")
+    ap.add_argument("--shift-dro-eta", type=float, default=None,
+                    help="GroupDRO step size for dlp/fm in dro mode (default: 0.01)")
+    ap.add_argument("--oof-grouped", action="store_true",
+                    help="OOF folds grouped by pseudo-regime (unseen-regime estimates)")
+    ap.add_argument("--ga-regime-grouped", action="store_true",
+                    help="feature-GA fitness on held-out regime clusters")
+    ap.add_argument("--offset-shrink", type=float, default=None,
+                    help="scale OOF-tuned class offsets by this factor in [0,1]")
+    ap.add_argument("--weight-shrink", type=float, default=None,
+                    help="shrink combiner weights toward equal by alpha in [0,1]")
     ap.add_argument("--zip-dir", type=Path, default=ROOT / "submissions",
                     help="directory for versioned submission ZIPs")
     ap.add_argument("--no-zip", action="store_true", help="skip versioned ZIP + registry")
@@ -576,6 +591,17 @@ def main():
         cfg.ga_polish_evals = int(args.ga_polish_evals)
     if args.max_submission_mb is not None:
         cfg.max_submission_mb = float(args.max_submission_mb)
+    cfg.shift_weighting = args.shift_weighting or "none"
+    if args.shift_upweight is not None:
+        cfg.shift_upweight = float(args.shift_upweight)
+    if args.shift_dro_eta is not None:
+        cfg.shift_dro_eta = float(args.shift_dro_eta)
+    cfg.oof_grouped = bool(args.oof_grouped)
+    cfg.ga_regime_grouped = bool(args.ga_regime_grouped)
+    if args.offset_shrink is not None:
+        cfg.offset_shrink = float(args.offset_shrink)
+    if args.weight_shrink is not None:
+        cfg.weight_shrink = float(args.weight_shrink)
     t_start = time.time()
     args.reports.mkdir(parents=True, exist_ok=True)
     summary = {"config": vars(cfg), "members": list(cfg.members)}
@@ -672,7 +698,38 @@ def main():
         X_ga_tr_full = X_tr_cand[ga_tr_pos]
         X_ga_va_full = X_tr_cand[ga_va_pos]
 
+        if cfg.ga_regime_grouped:
+            _Xpool = np.vstack([X_ga_tr_full, X_ga_va_full])
+            _ypool = np.concatenate([y_tr_fit[ga_tr_pos], y_ga_va])
+            _gpool = regime_groups(_Xpool, seed=cfg.seed)
+            _ug = np.unique(_gpool)
+            _rng_g = np.random.default_rng(cfg.seed + 777)
+            _rng_g.shuffle(_ug)
+            _val_groups = _ug[:max(1, int(round(0.4 * len(_ug))))]
+            _is_va = np.isin(_gpool, _val_groups)
+            _tri = stratified_subsample_idx(
+                _ypool, np.where(~_is_va)[0], cfg.ga_eval_train_rows, cfg.seed)
+            _vai = stratified_subsample_idx(
+                _ypool, np.where(_is_va)[0], cfg.ga_eval_val_rows, cfg.seed + 1)
+            X_gtr, y_gtr = _Xpool[_tri], _ypool[_tri]
+            X_gva, y_gva, g_gva = _Xpool[_vai], _ypool[_vai], _gpool[_vai]
+            del _Xpool
+            log(f"GA regime-grouped fitness: train clusters="
+                f"{len(_ug) - len(_val_groups)}, val clusters={len(_val_groups)}, "
+                f"rows={len(_tri)}/{len(_vai)}")
+
         def ga_fitness(mask):
+            if cfg.ga_regime_grouped:
+                est = make_member("lgbm_a", seed=cfg.seed, n_jobs=cfg.n_jobs,
+                                  level="fast")
+                est.fit(X_gtr[:, mask], y_gtr)
+                proba = predict_proba_aligned(est, X_gva[:, mask])
+                pred = np.array(LABELS)[np.argmax(proba, axis=1)]
+                base = fast_score(y_gva, pred)["score"]
+                per_g = [fast_score(y_gva[g_gva == gv], pred[g_gva == gv])["score"]
+                         for gv in np.unique(g_gva) if (g_gva == gv).sum() >= 200]
+                spread = float(np.std(per_g)) if len(per_g) >= 3 else 0.0
+                return base - 0.5 * spread - cfg.ga_parsimony * int(mask.sum())
             est = make_member("lgbm_a", seed=cfg.seed, n_jobs=cfg.n_jobs, level="fast")
             est.fit(X_ga_tr_full[:, mask], y_tr_fit[ga_tr_pos])
             proba = predict_proba_aligned(est, X_ga_va_full[:, mask])
@@ -708,8 +765,16 @@ def main():
     from sklearn.model_selection import StratifiedKFold
     log(f"Generating {cfg.oof_splits}-fold OOF probabilities for {list(cfg.members)} ...")
     oof_probs = {name: np.zeros((len(y_tr_fit), 3)) for name in cfg.members}
-    skf = StratifiedKFold(n_splits=cfg.oof_splits, shuffle=True, random_state=cfg.seed)
-    for fold, (f_tr, f_va) in enumerate(skf.split(X_tr, y_tr_fit)):
+    if cfg.oof_grouped:
+        _oof_groups = regime_groups(X_tr, seed=cfg.seed)
+        _splits = grouped_kfold_splits(cfg.oof_splits, y_tr_fit, _oof_groups,
+                                       seed=cfg.seed)
+        log(f"OOF folds grouped by {len(np.unique(_oof_groups))} pseudo-regimes")
+    else:
+        skf = StratifiedKFold(n_splits=cfg.oof_splits, shuffle=True,
+                              random_state=cfg.seed)
+        _splits = list(skf.split(X_tr, y_tr_fit))
+    for fold, (f_tr, f_va) in enumerate(_splits):
         w_fold = compute_shift_weights(X_tr[f_tr], y_tr_fit[f_tr], cfg)
         groups_fold = compute_shift_groups(X_tr[f_tr], cfg)
         for name in cfg.members:
@@ -759,6 +824,19 @@ def main():
             combiner_spec, plist_oof, y_tr_fit)
         log(f"Class-offset tuning on OOF: {offset_info['score_before']:.4f} "
             f"-> {offset_info['score_after']:.4f}")
+        if cfg.weight_shrink > 0 and combiner_spec.get("weights") is not None:
+            combiner_spec = dict(combiner_spec)
+            combiner_spec["weights"] = [
+                float(x) for x in shrink_weights(combiner_spec["weights"],
+                                                 cfg.weight_shrink)]
+            log(f"Combiner weights shrunk toward equal (alpha={cfg.weight_shrink})")
+        if cfg.offset_shrink != 1.0 and combiner_spec.get("offsets") is not None:
+            combiner_spec = dict(combiner_spec)
+            combiner_spec["offsets"] = [
+                float(x) for x in shrink_offsets(combiner_spec["offsets"],
+                                                 cfg.offset_shrink)]
+            log(f"Class offsets shrunk by factor {cfg.offset_shrink}: "
+                f"{combiner_spec['offsets']}")
         weights = expanded_weights(combiner_spec, cfg.members)
         offsets = np.asarray(combiner_spec.get("offsets", [0.0, 0.0, 0.0]),
                              dtype=np.float64)
@@ -990,6 +1068,40 @@ def main():
 
     summary["total_seconds"] = time.time() - t_start
     (args.reports / "train_summary.json").write_text(json.dumps(summary, indent=2, default=str))
+    try:
+        import subprocess as _sp
+        from src.experiment import append_experiment
+        _commit = _sp.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
+                          capture_output=True, text=True, timeout=10)
+        _ens = (summary.get("holdout_last20") or {}).get(
+            "ensemble_train80fit") or {}
+        append_experiment(args.reports / "experiments.jsonl", {
+            "experiment_id": f"monolith-{int(time.time())}",
+            "git_commit": (_commit.stdout.strip() or "unknown")
+            if _commit.returncode == 0 else "unknown",
+            "config": {"preset": cfg.preset, "quick": cfg.quick,
+                       "combiner": cfg.combiner,
+                       "shift_weighting": cfg.shift_weighting,
+                       "oof_grouped": cfg.oof_grouped,
+                       "ga_regime_grouped": cfg.ga_regime_grouped,
+                       "offset_shrink": cfg.offset_shrink,
+                       "weight_shrink": cfg.weight_shrink,
+                       "member_level": cfg.member_level,
+                       "final_fit": cfg.final_fit},
+            "seed": cfg.seed,
+            "data_version": str(args.data),
+            "feature_set": (f"selected {len(selected_idx)}/"
+                            f"{(summary.get('feature_selection') or {}).get('n_candidates', '?')}"),
+            "model": "+".join(cfg.members),
+            "validation": ("grouped_oof+grouped_metaCV+random_holdout"
+                           if cfg.oof_grouped else
+                           "random_oof+grouped_metaCV+random_holdout"),
+            "score": _ens.get("score"), "macro_f1": _ens.get("macro_f1"),
+            "auc": _ens.get("auc"), "mcc": _ens.get("mcc"),
+            "notes": "monolithic src.train run",
+        })
+    except Exception:
+        pass
     write_run_report(args.reports / "summary.md", summary)
     log(f"Done in {summary['total_seconds']:.0f}s. Reports in {args.reports}")
 

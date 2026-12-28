@@ -119,3 +119,50 @@ al., NeurIPS'21). Full verdicts per family in DISTRIBUTION_SHIFT.md.
 2. Approve/reject the Phase 3 validation redesign above.
 3. Until then: no default-methodology changes; new tooling is
    additive and tested (ledger, validation utils, 3 scripts).
+
+## Phase 3 implementation status (implemented, defaults unchanged)
+
+Implemented as opt-in flags only (defaults preserve all prior behaviour):
+
+| Flag | Effect | Where |
+|---|---|---|
+| `--oof-grouped` | Stage-4 OOF folds via `StratifiedGroupKFold` on pseudo-regime clusters instead of random stratified folds | `src/validation.py:grouped_kfold_splits`; wired in `src/pipeline.py` (`stage_oof`) and `src/train.py` (`--oof-grouped`) |
+| `--ga-regime-grouped` | Stage-3 GA fitness scored on held-out regime clusters (leave-cluster-out) instead of a single random split | `src/pipeline.py:stage_select` fitness path |
+| `--offset-shrink F` | Scales tuned class offsets toward 0 by factor F ∈ [0,1] | `src/validation.py:shrink_offsets` |
+| `--weight-shrink A` | Shrinks ensemble weights toward uniform by A ∈ [0,1] | `src/validation.py:shrink_weights` |
+
+Every run now appends to the experiment ledger
+(`src/experiment.py:append_experiment`): experiment_id, git commit, full
+config, seed, data version, feature set, model, validation protocol,
+score, timings, package size.
+
+### Synthetic evidence (`scripts/benchmark_grouped_validation.py`, seed 7)
+
+Spurious-reversal synthetic shift data (regimes 0–1 train, regime 2 =
+unseen transfer). Per-member Spearman correlation of each OOF protocol's
+ranking against the true transfer ranking, and mean optimism gap
+(mean OOF − transfer):
+
+| OOF protocol | Spearman vs transfer | Mean optimism gap |
+|---|---|---|
+| random stratified (current default) | +0.314 | +0.4256 |
+| pseudo-regime grouped (`--oof-grouped`) | +0.714 | +0.4100 |
+| true-regime leave-one-out (oracle groups) | +0.829 | +0.3531 |
+
+Reading: pseudo-regime grouped OOF is a **better ranking signal** for
+transfer than random OOF (ρ 0.71 vs 0.31), approaching the oracle-group
+ceiling (0.83) — but **both** protocols remain wildly optimistic in
+absolute terms (+0.41/+0.43). Grouped validation must therefore be used
+for model/combiner *selection*, never quoted as the expected test score.
+Caveat: synthetic data only; the real-data verdict requires
+`--oof-grouped` runs on the actual file.
+
+### Still pending (user, local machine)
+
+1. `git lfs pull`, then `python scripts/check_package.py --package <scored ZIP>`
+   on the exact ZIP that scored 0.4268 (hypotheses H4/H6).
+2. `python scripts/analyze_shift.py --data data/data_snappy.parquet`
+   (real pseudo-regime prevalence/PSI/KS/correlation drift).
+3. `python scripts/benchmark_baselines.py --data real` under
+   random/grouped/transfer protocols.
+4. Confirm which submission ZIP/date produced the 0.4268 score (H6).

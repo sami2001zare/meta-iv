@@ -65,3 +65,46 @@ def grouped_holdout_scores(member_probs_list, weights, y_true, groups,
 
     y_pred = codes_to_labels(pred_codes)
     return worst_group_summary(np.asarray(y_true), y_pred, groups)
+
+
+def grouped_kfold_splits(n_splits, y, groups, seed=42):
+    """StratifiedGroupKFold splits (fallback: stratified random folds).
+
+    Groups are pseudo-regime ids; returning group-disjoint folds makes
+    OOF scores estimate unseen-regime performance instead of
+    same-mixture performance.  Falls back to plain stratified folds
+    when there are fewer groups than splits.
+    """
+    from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
+
+    y = np.asarray(y)
+    groups = np.asarray(groups)
+    n_groups = len(np.unique(groups)) if len(groups) else 0
+    if n_groups >= int(n_splits) and n_groups >= 2:
+        try:
+            return list(StratifiedGroupKFold(
+                n_splits=int(n_splits), shuffle=True, random_state=int(seed)
+            ).split(np.zeros(len(y)), y, groups))
+        except Exception:
+            pass
+    return list(StratifiedKFold(
+        n_splits=int(n_splits), shuffle=True, random_state=int(seed)
+    ).split(np.zeros(len(y)), y))
+
+
+def shrink_weights(weights, alpha):
+    """Shrink weights toward uniform: (1-alpha)*w + alpha/K (alpha in [0,1])."""
+    w = np.asarray(weights, dtype=np.float64)
+    if not (0.0 <= float(alpha) <= 1.0):
+        raise ValueError(f"weight shrink alpha must be in [0,1], got {alpha}")
+    if w.sum() <= 0:
+        return np.full(len(w), 1.0 / max(len(w), 1))
+    w = w / w.sum()
+    return (1.0 - float(alpha)) * w + float(alpha) / len(w)
+
+
+def shrink_offsets(offsets, factor):
+    """Scale class offsets toward zero (factor 1 = full, 0 = none)."""
+    if not (0.0 <= float(factor) <= 1.0):
+        raise ValueError(f"offset shrink factor must be in [0,1], got {factor}")
+    return np.asarray(offsets, dtype=np.float64) * float(factor)

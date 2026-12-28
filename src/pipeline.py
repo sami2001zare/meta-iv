@@ -55,6 +55,7 @@ from src.combiner import (  # noqa: E402
 )
 from src.config import TrainConfig  # noqa: E402
 from src.shift import compute_shift_groups, compute_shift_weights  # noqa: E402
+from src.validation import grouped_kfold_splits, shrink_offsets, shrink_weights  # noqa: E402
 from src.disagreement import disagreement_report, format_markdown  # noqa: E402
 from src.features import RowFeatureBuilder  # noqa: E402
 from src.ga import FEATURE_GA_VERSION, optimize_ensemble_weights, optimize_feature_mask  # noqa: E402
@@ -115,6 +116,12 @@ def build_cfg(args) -> TrainConfig:
         cfg.shift_upweight = float(args.shift_upweight)
     if getattr(args, "shift_dro_eta", None) is not None:
         cfg.shift_dro_eta = float(args.shift_dro_eta)
+    cfg.oof_grouped = bool(getattr(args, "oof_grouped", False))
+    cfg.ga_regime_grouped = bool(getattr(args, "ga_regime_grouped", False))
+    if getattr(args, "offset_shrink", None) is not None:
+        cfg.offset_shrink = float(args.offset_shrink)
+    if getattr(args, "weight_shrink", None) is not None:
+        cfg.weight_shrink = float(args.weight_shrink)
     return cfg
 
 
@@ -157,6 +164,18 @@ def add_common_arguments(parser):
                         help="JTT error-row upweight factor (default: 8)")
     parser.add_argument("--shift-dro-eta", type=float, default=None,
                         help="GroupDRO step size for dlp/fm in dro mode (default: 0.01)")
+    parser.add_argument("--oof-grouped", action="store_true",
+                        help="stage-4 OOF folds grouped by pseudo-regime "
+                             "(unseen-regime estimates instead of random folds)")
+    parser.add_argument("--ga-regime-grouped", action="store_true",
+                        help="stage-3 GA fitness on held-out regime clusters "
+                             "(score - 0.5*per-cluster std - parsimony)")
+    parser.add_argument("--offset-shrink", type=float, default=None,
+                        help="scale OOF-tuned class offsets by this factor in [0,1] "
+                             "(default 1.0; 0.0 = plain argmax)")
+    parser.add_argument("--weight-shrink", type=float, default=None,
+                        help="shrink combiner weights toward equal by alpha in [0,1] "
+                             "(default 0.0; 1.0 = equal weights)")
     parser.add_argument("--zip-dir", type=Path, default=ROOT / "submissions",
                         help="directory for versioned submission ZIPs")
     parser.add_argument("--no-zip", action="store_true", help="skip versioned ZIP + registry")
@@ -335,7 +354,7 @@ def _ga_fingerprint(meta_fp, cfg) -> str:
         "eval_train_rows": cfg.ga_eval_train_rows,
         "eval_val_rows": cfg.ga_eval_val_rows,
         "min_features": cfg.ga_min_features, "seed": cfg.seed,
-        "quick": cfg.quick,
+        "quick": cfg.quick, "ga_regime_grouped": cfg.ga_regime_grouped,
     })
 
 
@@ -385,7 +404,38 @@ def stage_select(args) -> dict:
         }
         log("Skipping GA: keeping all candidate features.")
     else:
+        if cfg.ga_regime_grouped:
+            _Xpool = np.vstack([X_ga_tr, X_ga_va])
+            _ypool = np.concatenate([y_ga_tr, y_ga_va])
+            _gpool = regime_groups(_Xpool, seed=cfg.seed)
+            _ug = np.unique(_gpool)
+            _rng_g = np.random.default_rng(cfg.seed + 777)
+            _rng_g.shuffle(_ug)
+            _val_groups = _ug[:max(1, int(round(0.4 * len(_ug))))]
+            _is_va = np.isin(_gpool, _val_groups)
+            _tri = stratified_subsample_idx(
+                _ypool, np.where(~_is_va)[0], cfg.ga_eval_train_rows, cfg.seed)
+            _vai = stratified_subsample_idx(
+                _ypool, np.where(_is_va)[0], cfg.ga_eval_val_rows, cfg.seed + 1)
+            X_gtr, y_gtr = _Xpool[_tri], _ypool[_tri]
+            X_gva, y_gva, g_gva = _Xpool[_vai], _ypool[_vai], _gpool[_vai]
+            del _Xpool
+            log(f"GA regime-grouped fitness: train clusters="
+                f"{len(_ug) - len(_val_groups)}, val clusters={len(_val_groups)}, "
+                f"rows={len(_tri)}/{len(_vai)}")
+
         def fitness(mask):
+            if cfg.ga_regime_grouped:
+                est = make_member("lgbm_a", seed=cfg.seed, n_jobs=cfg.n_jobs,
+                                  level="fast")
+                est.fit(X_gtr[:, mask], y_gtr)
+                proba = predict_proba_aligned(est, X_gva[:, mask])
+                pred = np.array(LABELS)[np.argmax(proba, axis=1)]
+                base = fast_score(y_gva, pred)["score"]
+                per_g = [fast_score(y_gva[g_gva == gv], pred[g_gva == gv])["score"]
+                         for gv in np.unique(g_gva) if (g_gva == gv).sum() >= 200]
+                spread = float(np.std(per_g)) if len(per_g) >= 3 else 0.0
+                return base - 0.5 * spread - cfg.ga_parsimony * int(mask.sum())
             est = make_member("lgbm_a", seed=cfg.seed, n_jobs=cfg.n_jobs, level="fast")
             est.fit(X_ga_tr[:, mask], y_ga_tr)
             proba = predict_proba_aligned(est, X_ga_va[:, mask])
@@ -436,6 +486,7 @@ def _oof_fingerprint(meta, sel, cfg) -> str:
         "shift_weighting": cfg.shift_weighting,
         "shift_upweight": cfg.shift_upweight,
         "shift_dro_eta": cfg.shift_dro_eta,
+        "oof_grouped": cfg.oof_grouped,
     })
 
 
@@ -462,8 +513,17 @@ def stage_oof(args) -> dict:
         f"{X_sel.shape} selected features ...")
     from sklearn.model_selection import StratifiedKFold
     probs = {name: np.zeros((len(y), 3), dtype=np.float32) for name in cfg.members}
-    skf = StratifiedKFold(n_splits=cfg.oof_splits, shuffle=True, random_state=cfg.seed)
-    for fold, (f_tr, f_va) in enumerate(skf.split(X_sel, y)):
+    if cfg.oof_grouped:
+        _oof_groups = regime_groups(X_sel, seed=cfg.seed)
+        oof_splits_list = grouped_kfold_splits(
+            cfg.oof_splits, y, _oof_groups, seed=cfg.seed)
+        log(f"OOF folds grouped by {len(np.unique(_oof_groups))} pseudo-regimes "
+            "(unseen-regime validation)")
+    else:
+        skf = StratifiedKFold(n_splits=cfg.oof_splits, shuffle=True,
+                              random_state=cfg.seed)
+        oof_splits_list = list(skf.split(X_sel, y))
+    for fold, (f_tr, f_va) in enumerate(oof_splits_list):
         w_fold = compute_shift_weights(X_sel[f_tr], y[f_tr], cfg)
         groups_fold = compute_shift_groups(X_sel[f_tr], cfg)
         for name in cfg.members:
@@ -509,7 +569,9 @@ def stage_weights(args) -> dict:
     w_fp = _hash_obj({"oof": om["fingerprint"], "skip": cfg.skip_ga_weights,
                       "pop": cfg.ga_weight_pop, "gens": cfg.ga_weight_gens,
                       "combiner": cfg.combiner, "combiner_cv": "regime-grouped-v2-greedy-offsets",
-                      "quick": cfg.quick, "seed": cfg.seed})
+                      "quick": cfg.quick, "seed": cfg.seed,
+                      "offset_shrink": cfg.offset_shrink,
+                      "weight_shrink": cfg.weight_shrink})
     w_path = work / "ensemble_weights.json"
     if not args.force and w_path.exists() and (work / "combiner.joblib").exists():
         w = _load_json(w_path)
@@ -557,6 +619,19 @@ def stage_weights(args) -> dict:
         combiner_spec, offset_info = with_tuned_offsets(combiner_spec, plist, y)
         log(f"Class-offset tuning on OOF: {offset_info['score_before']:.4f} "
             f"-> {offset_info['score_after']:.4f}")
+        if cfg.weight_shrink > 0 and combiner_spec.get("weights") is not None:
+            combiner_spec = dict(combiner_spec)
+            combiner_spec["weights"] = [
+                float(x) for x in shrink_weights(combiner_spec["weights"],
+                                                 cfg.weight_shrink)]
+            log(f"Combiner weights shrunk toward equal (alpha={cfg.weight_shrink})")
+        if cfg.offset_shrink != 1.0 and combiner_spec.get("offsets") is not None:
+            combiner_spec = dict(combiner_spec)
+            combiner_spec["offsets"] = [
+                float(x) for x in shrink_offsets(combiner_spec["offsets"],
+                                                 cfg.offset_shrink)]
+            log(f"Class offsets shrunk by factor {cfg.offset_shrink}: "
+                f"{combiner_spec['offsets']}")
         weights = expanded_weights(combiner_spec, members)
         offsets = np.asarray(combiner_spec.get("offsets", [0.0, 0.0, 0.0]),
                              dtype=np.float64)
@@ -627,6 +702,10 @@ def stage_final(args) -> dict:
         "shift_weighting": cfg.shift_weighting,
         "shift_upweight": cfg.shift_upweight,
         "shift_dro_eta": cfg.shift_dro_eta,
+        "offset_shrink": cfg.offset_shrink,
+        "weight_shrink": cfg.weight_shrink,
+        "oof_grouped": cfg.oof_grouped,
+        "ga_regime_grouped": cfg.ga_regime_grouped,
     })
 
     log(f"Loading {args.data} for final fits (fingerprint check) ...")
@@ -863,6 +942,43 @@ def stage_final(args) -> dict:
         "config": vars(cfg),
     }
     _save_json(reports / "final_summary.json", final_summary)
+    try:
+        import subprocess as _sp
+        from src.experiment import append_experiment
+        _commit = _sp.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
+                          capture_output=True, text=True, timeout=10)
+        _ens = (holdout_eval or {}).get("ensemble", {}) or {}
+        append_experiment(reports / "experiments.jsonl", {
+            "experiment_id": f"stepwise-{final_fp}",
+            "git_commit": (_commit.stdout.strip() or "unknown")
+            if _commit.returncode == 0 else "unknown",
+            "config": {"preset": cfg.preset, "quick": cfg.quick,
+                       "combiner": cfg.combiner,
+                       "combiner_kind": combiner_spec["kind"],
+                       "shift_weighting": cfg.shift_weighting,
+                       "oof_grouped": cfg.oof_grouped,
+                       "ga_regime_grouped": cfg.ga_regime_grouped,
+                       "offset_shrink": cfg.offset_shrink,
+                       "weight_shrink": cfg.weight_shrink,
+                       "member_level": cfg.member_level,
+                       "final_fit": cfg.final_fit},
+            "seed": cfg.seed,
+            "data_version": meta.get("sample_hash", "unknown"),
+            "feature_set": f"selected {len(selected_idx)}/{meta['n_candidates']}",
+            "model": "+".join(members),
+            "validation": ("grouped_oof+grouped_metaCV+random_holdout"
+                           if cfg.oof_grouped else
+                           "random_oof+grouped_metaCV+random_holdout"),
+            "score": _ens.get("score"),
+            "macro_f1": _ens.get("macro_f1"), "auc": _ens.get("auc"),
+            "mcc": _ens.get("mcc"),
+            "infer_ms_row": round(float(latency_ms), 3),
+            "size_mb": round(float(package_info.get("submission_zip_size_mb")
+                                   or size_mb), 3),
+            "notes": f"parity={parity:.3f} run={package_info.get('run_name')}",
+        })
+    except Exception:
+        pass
     log(f"Step 6 done. Parity={parity:.3f}, latency={latency_ms:.1f} ms/row "
         f"(~{latency_ms * 52908 / 1000:.0f}s / 52,908 rows).")
     log("To submit: upload the versioned ZIP from submissions/ "

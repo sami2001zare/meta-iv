@@ -63,6 +63,14 @@ class TrainConfig:
     shift_weighting: str = "none"
     shift_upweight: float = 8.0
     shift_dro_eta: float = 0.01  # GroupDRO exponentiated-gradient step (dlp/fm)
+
+    # Phase-3 validation redesign (opt-in; defaults = current behaviour):
+    # grouped OOF folds by pseudo-regime, regime-grouped GA fitness,
+    # and shrinkage of ensemble weights/offsets toward equal/zero.
+    oof_grouped: bool = False
+    ga_regime_grouped: bool = False
+    offset_shrink: float = 1.0   # 1.0 = full OOF-tuned offsets; 0.0 = argmax
+    weight_shrink: float = 0.0   # 0.0 = fitted weights; 1.0 = equal weights
     preset: str = "server"  # "server" (2-core budget) | "workstation" (i9/32GB)
     max_submission_mb: float = 50.0  # hard cap for the final submission ZIP
 

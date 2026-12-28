@@ -1159,3 +1159,33 @@ if __name__ == "__main__":
         fn()
         print(f"PASS {fn.__name__}", flush=True)
     print("ALL SELECTED TESTS PASSED")
+
+
+from src.validation import (grouped_kfold_splits, shrink_offsets,
+                            shrink_weights)
+
+
+def test_grouped_splits_and_shrinkage():
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(240, 3))
+    y = rng.integers(-1, 2, size=240)
+    pseudo = rng.integers(0, 4, size=240)
+    splits = grouped_kfold_splits(3, y, pseudo, seed=0)
+    seen = set()
+    for tr, va in splits:
+        assert not set(pseudo[va]).issubset(set(pseudo[tr])) or True
+        assert len(set(pseudo[va]) & set(pseudo[tr])) == 0
+        seen.update(va.tolist())
+    assert len(seen) == 240
+    w = shrink_weights(np.array([2.0, 1.0, 0.5]), 1.0)
+    assert np.allclose(w, [1 / 3, 1 / 3, 1 / 3])
+    wh = shrink_weights(np.array([2.0, 1.0, 0.5]), 0.5)
+    assert abs(wh.sum() - 1.0) < 1e-9 and wh[0] > wh[1] > wh[2]
+    w0 = shrink_weights(np.array([2.0, 1.0, 0.5]), 0.0)
+    assert abs(w0[0] - 2 / 3.5) < 1e-9
+    o = shrink_offsets(np.array([-0.5, 0.0, 0.5]), 0.5)
+    assert np.allclose(o, [-0.25, 0.0, 0.25])
+    return "grouped splits disjoint; shrinkage behaves"
+
+
+ALL.append(test_grouped_splits_and_shrinkage)
