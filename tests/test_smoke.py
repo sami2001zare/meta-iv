@@ -1069,6 +1069,57 @@ def test_groupdro_dlp_fm_worst_group():
     assert est.dro_eta == 0.05 and est.dro_q_ is not None
 
 
+
+
+def test_experiment_ledger_and_validation_utils():
+    """Experiment ledger validation + grouped-score utilities + PSI."""
+    import tempfile
+    from pathlib import Path as _P
+
+    from src.experiment import append_experiment, best_by_validation, load_experiments
+    from src.validation import grouped_holdout_scores, worst_group_summary
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _P(tmp) / "experiments.jsonl"
+        try:
+            append_experiment(path, {"experiment_id": "incomplete"})
+            raise AssertionError("incomplete record was accepted")
+        except ValueError:
+            pass
+        base = {"git_commit": "abc", "config": {}, "seed": 1,
+                "data_version": "v1", "feature_set": "raw",
+                "validation": "grouped_clusters"}
+        append_experiment(path, {**base, "experiment_id": "e1",
+                                 "model": "logreg", "score": 0.5})
+        append_experiment(path, {**base, "experiment_id": "e2",
+                                 "model": "lgbm_a", "score": 0.6})
+        recs = load_experiments(path)
+        assert len(recs) == 2 and "timestamp" in recs[0]
+        assert best_by_validation(recs, "grouped_clusters")["experiment_id"] == "e2"
+        assert load_experiments(_P(tmp) / "missing.jsonl") == []
+
+    # Grouped scoring: identical predictions split across two groups.
+    y = np.array([-1, 0, 1] * 100)
+    pred = y.copy(); pred[:50] = 0
+    g = np.array([0] * 150 + [1] * 150)
+    summ = worst_group_summary(y, pred, g)
+    assert summ["n_groups"] == 2 and summ["worst_group"] == 0
+    assert summ["worst_group_score"] < summ["mean_group_score"]
+    assert summ["per_group"][1]["score"] > 0.99  # perfect on group 1
+
+    probs = np.full((300, 3), 0.1); probs[np.arange(300), (y + 1)] = 0.8
+    out = grouped_holdout_scores([probs], [1.0], y, g)
+    assert out["worst_group_score"] > 0.99
+
+    # PSI: identical distributions ~0, shifted large.
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from analyze_shift import psi_score
+    rng = np.random.default_rng(0)
+    a = rng.normal(size=5000)
+    assert psi_score(a, rng.normal(size=5000)) < 0.02
+    assert psi_score(a, rng.normal(1.5, 1.0, size=5000)) > 0.5
+
+
 ALL = [
     test_fast_score_matches_sdk,
     test_builder_row_parity_and_clipping,
@@ -1087,6 +1138,7 @@ ALL = [
     test_ebm_learning_and_parity,
     test_scarf_gradient_and_learning,
     test_groupdro_dlp_fm_worst_group,
+    test_experiment_ledger_and_validation_utils,
     test_temperature_scaling_improves_nll,
     test_pair_screening_planted_interaction,
     test_combiner_framework_and_package_parity,
