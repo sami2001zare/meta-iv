@@ -166,3 +166,21 @@ Caveat: synthetic data only; the real-data verdict requires
 3. `python scripts/benchmark_baselines.py --data real` under
    random/grouped/transfer protocols.
 4. Confirm which submission ZIP/date produced the 0.4268 score (H6).
+
+## Checkpoint A/B record (user-approved)
+
+- **A (investigation):** repository map re-verified at `ee7c0fd` against
+  source (metric, one-row replay, 13 default members, staged pipeline with
+  fingerprinted checkpoints, ≤50 MB enforcement, never-raise fallback).
+  One correction to earlier summaries: `analyze_shift.py` defaults to
+  16 clusters; the 8-cluster run was synthetic-only.
+- **B (proposal, approved):** B1 real-data diagnostic pack (user, local)
+  + B2 one-variable grouped-validation experiment, **pre-registered in
+  `docs/EXPERIMENT_PROTOCOL_B2.md` before any real-data result exists**
+  (keep-criteria: ≥+0.002 primary grouped yardstick, worst-group guard,
+  seed-7 replication; random-holdout wins never decisive).
+- **Fallback policy:** keep never-raise majority fallback (user decision);
+  failures diagnosed externally via `scripts/check_package.py`.
+- No code changed in Checkpoint A/B. Next: user runs B1 locally; B2 arms
+  run locally under the frozen protocol; analysis + any default change
+  only after criteria + approval.
