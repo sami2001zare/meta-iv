@@ -429,6 +429,7 @@ def evaluate_combiners(member_probs_list, y_labels, members, *, seed=42,
     candidates = ["equal_voting"] + COMBINER_KINDS
     fold_scores = {c: [] for c in candidates}
     splits = None
+    fold_scheme = "stratified"  # recorded per candidate below (audit W6)
     if groups is not None:
         groups = np.asarray(groups)
         if len(groups) == len(y) and len(np.unique(groups)) >= n_splits:
@@ -436,11 +437,21 @@ def evaluate_combiners(member_probs_list, y_labels, members, *, seed=42,
                 splits = list(StratifiedGroupKFold(
                     n_splits=n_splits, shuffle=True,
                     random_state=seed + 9999).split(np.zeros(len(y)), y, groups))
-            except Exception:
+                fold_scheme = "grouped"
+            except Exception as exc:
+                print(f"[combiner-metaCV] grouped folds failed ({exc!r}); "
+                      "falling back to stratified folds", flush=True)
                 splits = None
+                fold_scheme = "stratified_fallback_grouped_failed"
+        else:
+            fold_scheme = "stratified_fallback_invalid_groups"
+            print("[combiner-metaCV] groups unusable for grouped folds; "
+                  "falling back to stratified folds", flush=True)
     if splits is None:
         skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed + 9999)
         splits = list(skf.split(np.zeros(len(y)), y))
+    print(f"[combiner-metaCV] fold scheme: {fold_scheme} "
+          f"({len(splits)} folds)", flush=True)
     for f_tr, f_va in splits:
         tr_probs = [p[f_tr] for p in member_probs_list]
         va_probs = [p[f_va] for p in member_probs_list]
@@ -452,5 +463,7 @@ def evaluate_combiners(member_probs_list, y_labels, members, *, seed=42,
                                 seed=seed, n_jobs=n_jobs, ga_pop=ga_pop,
                                 ga_gens=ga_gens, refine=False)
             fold_scores[kind].append(_score_spec(spec, va_probs, y_code[f_va]))
-    return {c: {"cv_score": float(np.mean(s)), "fold_scores": [float(x) for x in s]}
+    return {c: {"cv_score": float(np.mean(s)),
+                  "fold_scores": [float(x) for x in s],
+                  "fold_scheme": fold_scheme}
             for c, s in fold_scores.items()}

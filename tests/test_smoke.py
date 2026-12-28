@@ -1189,3 +1189,45 @@ def test_grouped_splits_and_shrinkage():
 
 
 ALL.append(test_grouped_splits_and_shrinkage)
+
+
+def test_wasserstein_and_fold_scheme_recording():
+    # Wasserstein helper + analyze_shift output fields (audit honesty fixes)
+    import importlib.util
+    from pathlib import Path as _P
+    _spec = importlib.util.spec_from_file_location(
+        "analyze_shift_mod",
+        _P(__file__).resolve().parents[1] / "scripts" / "analyze_shift.py")
+    _mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    a = np.linspace(0.0, 1.0, 200)
+    assert _mod._wasserstein(a, a) == 0.0
+    assert _mod._wasserstein(a, a + 2.0) > 1.9
+    assert _mod._wasserstein(a, np.array([])) == 0.0
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(600, 4)); X[300:, 0] += 3.0
+    y = rng.integers(-1, 2, size=600)
+    res = _mod.analyze(X, y, ["a", "b", "c", "d"], seed=0, n_clusters=4)
+    assert "wasserstein_median_all_features" in res
+    assert "wasserstein_max_over_regimes_top" in res
+    assert res["wasserstein_median_all_features"] >= 0.0
+    # Meta-CV fold scheme is recorded per candidate (audit W6): groupedff
+    # when valid groups are supplied, stratified otherwise.
+    from src.combiner import evaluate_combiners
+    rng2 = np.random.default_rng(1)
+    n = 240
+    probs = []
+    for _ in range(2):
+        p = rng2.random((n, 3)); probs.append(p / p.sum(axis=1, keepdims=True))
+    yy = rng2.integers(-1, 2, size=n)
+    ev_s = evaluate_combiners(probs, yy, ["m1", "m2"], seed=0, n_jobs=1,
+                              ga_pop=4, ga_gens=2, n_splits=2, groups=None)
+    assert all(v["fold_scheme"] == "stratified" for v in ev_s.values())
+    gg = rng2.integers(0, 6, size=n)
+    ev_g = evaluate_combiners(probs, yy, ["m1", "m2"], seed=0, n_jobs=1,
+                              ga_pop=4, ga_gens=2, n_splits=2, groups=gg)
+    assert all(v["fold_scheme"] == "grouped" for v in ev_g.values())
+    return "wasserstein ok; fold_scheme recorded (stratified/grouped)"
+
+
+ALL.append(test_wasserstein_and_fold_scheme_recording)

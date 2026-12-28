@@ -977,8 +977,13 @@ def stage_final(args) -> dict:
                                    or size_mb), 3),
             "notes": f"parity={parity:.3f} run={package_info.get('run_name')}",
         })
-    except Exception:
-        pass
+    except Exception as exc:
+        # Fail loud in training (audit W11): a run without a ledger record
+        # is not reproducible evidence. Package/ZIP are already written;
+        # the exception marks this run as NOT recorded.
+        raise RuntimeError(
+            f"experiment ledger append failed ({exc!r}); run is NOT "
+            f"recorded in {reports / 'experiments.jsonl'}") from exc
     log(f"Step 6 done. Parity={parity:.3f}, latency={latency_ms:.1f} ms/row "
         f"(~{latency_ms * 52908 / 1000:.0f}s / 52,908 rows).")
     log("To submit: upload the versioned ZIP from submissions/ "

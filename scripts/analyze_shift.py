@@ -63,6 +63,18 @@ def psi_score(expected, actual, quantiles=10, eps=1e-4):
     return float(np.sum((a_pct - e_pct) * np.log(a_pct / e_pct)))
 
 
+def _wasserstein(a, b):
+    """1-Wasserstein distance on finite values (0.0 if either side empty)."""
+    from scipy.stats import wasserstein_distance
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    a = a[np.isfinite(a)]
+    b = b[np.isfinite(b)]
+    if len(a) == 0 or len(b) == 0:
+        return 0.0
+    return float(wasserstein_distance(a, b))
+
+
 def _top_k(values, names, k=15):
     order = np.argsort(np.asarray(values))[::-1][:k]
     return [{"feature": str(names[i]), "value": float(values[i])} for i in order]
@@ -87,6 +99,7 @@ def analyze(X, y, feature_names, *, seed=42, n_clusters=16, ks_subsample=8000):
 
     psi_max = np.zeros(d)
     ks_max = np.zeros(d)
+    ws_max = np.zeros(d)
     drift_max = np.zeros(d)
     mu_all = np.nanmean(X, axis=0)
     sd_all = np.nanstd(X, axis=0)
@@ -104,6 +117,7 @@ def analyze(X, y, feature_names, *, seed=42, n_clusters=16, ks_subsample=8000):
             psi_max[j] = max(psi_max[j], psi_score(X[:, j], col_g))
             ks_max[j] = max(ks_max[j], float(ks_2samp(
                 col_g[np.isfinite(col_g)], X[rest_s, j][np.isfinite(X[rest_s, j])]).statistic))
+            ws_max[j] = max(ws_max[j], _wasserstein(col_g, X[rest_s, j]))
             drift_max[j] = max(drift_max[j],
                                abs(float(np.nanmean(col_g) - mu_all[j])) / sd_all[j])
 
@@ -135,6 +149,8 @@ def analyze(X, y, feature_names, *, seed=42, n_clusters=16, ks_subsample=8000):
         "correlation_rms_drift_by_regime": corr_drift,
         "psi_median_all_features": float(np.median(psi_max)),
         "ks_median_all_features": float(np.median(ks_max)),
+        "wasserstein_max_over_regimes_top": _top_k(ws_max, feature_names),
+        "wasserstein_median_all_features": float(np.median(ws_max)),
     }
 
 
@@ -165,6 +181,8 @@ def main():
         f"- pooled prevalence: {result['label_prevalence_pooled']}",
         f"- median max-PSI over features: {result['psi_median_all_features']:.3f}",
         f"- median max-KS over features: {result['ks_median_all_features']:.3f}",
+        f"- median max-Wasserstein over features: "
+        f"{result['wasserstein_median_all_features']:.3f}",
         "",
         "## Label prevalence by regime",
     ]
@@ -174,6 +192,8 @@ def main():
     for title, key in [
         ("## Most PSI-unstable features (max over regimes)", "psi_max_over_regimes_top"),
         ("## Largest KS statistics (max over regimes)", "ks_max_over_regimes_top"),
+        ("## Largest Wasserstein distances (max over regimes)",
+         "wasserstein_max_over_regimes_top"),
         ("## Largest standardized mean drift (max over regimes)",
          "mean_drift_max_over_regimes_top"),
     ]:

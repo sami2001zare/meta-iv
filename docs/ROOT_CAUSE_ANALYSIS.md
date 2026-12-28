@@ -174,3 +174,29 @@ closes H4/H6; nothing in E requires redesign unless B1 implicates it.
 
 *No methodology code changed for this analysis. Synthetic results are labelled
 and must not be read as real-data evidence.*
+
+## Post-approval honesty fixes (implemented, defaults unchanged)
+
+User-approved diagnostics-only increment (no methodology/default changes;
+package never-raise fallback untouched):
+
+- **W6 fixed:** `evaluate_combiners` (`src/combiner.py`) now records
+  `fold_scheme` ∈ {`grouped`, `stratified`,
+  `stratified_fallback_grouped_failed`, `stratified_fallback_invalid_groups`}
+  in every candidate's result dict and prints it. Fallback behaviour itself
+  is unchanged — it is no longer silent.
+- **W11 fixed:** ledger append failures now raise `RuntimeError` in both
+  training paths (`src/pipeline.py` stage_final, `src/train.py` monolith)
+  with the ledger path in the message. Package/ZIP are already written at
+  that point by design; the run is explicitly marked NOT recorded.
+- **Wasserstein added** to `scripts/analyze_shift.py`: `_wasserstein`
+  helper + `wasserstein_max_over_regimes_top` /
+  `wasserstein_median_all_features` in JSON and MD outputs (synthetic smoke:
+  median 0.369, top f85 1.246 — synthetic only).
+
+Verified: new `test_wasserstein_and_fold_scheme_recording` PASS;
+`test_regime_grouped_combiner_selection`, `test_combiner_framework_and_package_parity`,
+`test_experiment_ledger_and_validation_utils` PASS;
+`test_stepwise_pipeline_checkpoint_reuse` PASS (195 s) and
+`test_end_to_end_quick_package` PASS (461 s) through the fail-loud ledger path.
+Next: user B1 local diagnostics (reported "soon"), then pre-registered B2 arms.

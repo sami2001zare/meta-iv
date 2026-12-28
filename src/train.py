@@ -1100,8 +1100,13 @@ def main():
             "auc": _ens.get("auc"), "mcc": _ens.get("mcc"),
             "notes": "monolithic src.train run",
         })
-    except Exception:
-        pass
+    except Exception as exc:
+        # Fail loud in training (audit W11): a run without a ledger record
+        # is not reproducible evidence. Package/ZIP are already written;
+        # the exception marks this run as NOT recorded.
+        raise RuntimeError(
+            f"experiment ledger append failed ({exc!r}); run is NOT "
+            f"recorded in {args.reports / 'experiments.jsonl'}") from exc
     write_run_report(args.reports / "summary.md", summary)
     log(f"Done in {summary['total_seconds']:.0f}s. Reports in {args.reports}")
 
