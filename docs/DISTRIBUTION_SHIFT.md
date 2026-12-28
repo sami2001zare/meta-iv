@@ -110,6 +110,48 @@ meta-CV improves (the shuffled holdout is shift-blind); synthetic
 prior is a small gain (+0.01-0.03 transfer), so expect noise-level
 differences locally and prefer the mode that wins grouped CV.
 
+## Why are we last (19/19, 0.4268, MCC 0.0222)? Ranked diagnosis
+
+Facts: local grouped-CV/holdout ~0.67-0.70; hidden score 0.4268 with
+MCC 0.0222 (predictions vary but barely correlate with hidden labels);
+leader only 0.4923/MCC 0.11 -- the whole field collapses on the hidden
+period, which is intrinsically much harder/shifted. Week 1 we were
+1st, then fell as leaders changed -- consistent with week-1 scoring
+on a same-period slice and the final hidden test being a later period.
+
+1. **Temporal/concept shift beyond pseudo-regime CV (most likely).**
+   KMeans pseudo-regimes measure *interpolation* across the shuffled
+   training mixture; a future period is *extrapolation*. Every
+   train-period optimization we stacked in -- GA feature selection on
+   a shuffled proxy (266/374 features kept), deep GBDTs, OOF-tuned
+   ensemble weights and class offsets -- trades robustness for local
+   fit, and each can go negative under shift.
+2. **Label-prevalence shift interacting with tuned offsets.** Offsets
+   maximize Macro-F1 at *training* prevalence; TableShift identifies
+   label-distribution change as the main driver of the gap. A cheap
+   probe: `--no-ga-weights` (equal voting, zero offsets).
+3. **Serving-path failure (must rule out).** `update()` never raises:
+   any per-member exception silently falls back to the majority label
+   for that row. Total fallback would give MCC exactly 0, so a *total*
+   break (e.g. sklearn pickle version mismatch on the server for the
+   `sklearn`-kind members) is inconsistent with MCC 0.0222 -- but
+   partial failures are possible. Test definitively with
+   `scripts/check_package.py` on the exact submitted ZIP in the
+   packaging environment: healthy score + zero exceptions on
+   training-file rows => not a serving bug.
+4. **Stale submission.** Score 0.4268 was recorded for a pre-regime-
+   grouped-combiner package; the polish selection, grouped meta-CV,
+   FM/EBM/SCARF members and shift weighting may never have been
+   submitted. Submit the current pipeline before deeper surgery.
+
+Cheap probes, in order: (a) run check_package.py; (b) submit current
+steps 4-6 (`--preset workstation --shift-weighting jtt`, members incl.
+ebm/dlp_scarf); (c) submit a robust-simple diagnostic
+(`--members logreg,lda,centroid_knn,extratrees --no-ga-weights`):
+if (c) beats the full ensemble on the leaderboard, brittleness is
+confirmed and the fix is a simpler/shallower, offset-free ensemble
+plus stronger GA parsimony -- not more capacity.
+
 ## Sources
 
 - Awesome list: https://github.com/weitianxin/awesome-distribution-shift
