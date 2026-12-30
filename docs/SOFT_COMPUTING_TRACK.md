@@ -153,3 +153,14 @@ hard-label metric as objective judge.
    required for any winner.
 
 *Design only. No implementation authorised by this document.*
+
+## Status update — ELM + FCM proposals (user-approved scope)
+
+User approved: ELM + Fuzzy C-Means proposals first; AIS deferred.
+Verified bibliography + formulations + pilot designs (synthetic gates
+E-P1/E-P2, F-P1/F-P2 with pre-set pass bars; chunked-Gram ELM solve;
+FCM soft-balance weights) are in `docs/ELM_FCM_PROPOSALS.md`.
+Correction recorded: journal ELM paper authors are Huang, Zhu & Siew
+(Neurocomputing 2006), multiclass extension Huang et al. 2012 — earlier
+"Widrow" attribution belonged to the conference lineage. No implementation
+yet; synthetic-gate implementation requires fresh approval.
