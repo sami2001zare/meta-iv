@@ -1261,3 +1261,51 @@ def test_step_logging_writes_file_and_restores():
 
 
 ALL.append(test_step_logging_writes_file_and_restores)
+
+
+def test_elm_learning_parity_and_determinism():
+    from src.elm import NumpyELMClassifier
+    rng = np.random.default_rng(3)
+    n, d = 3000, 20
+    X = rng.normal(size=(n, d))
+    scores = np.column_stack([X[:, 0] * 1.5 + X[:, 3], X[:, 1] * 1.2,
+                              -X[:, 2] * 1.4 + X[:, 4]])
+    y = np.array([-1, 0, 1])[np.argmax(scores + rng.normal(scale=0.8, size=scores.shape), axis=1)]
+    tr, va = slice(0, 2400), slice(2400, None)
+    est = NumpyELMClassifier(n_hidden=512, seed=0).fit(X[tr], y[tr])
+    sc = fast_score(y[va], est.predict(X[va]))["score"]
+    assert sc > 0.60, f"ELM failed to learn synthetic signal: {sc:.4f}"
+    P = est.predict_proba(X[va][:50])
+    P_row = np.vstack([est.predict_proba(X[va][i:i + 1])[0] for i in range(50)])
+    assert np.max(np.abs(P - P_row)) < 1e-9
+    assert set(est.package_payload()) == {"W_in", "b_in", "beta", "center", "scale", "classes"}
+    est2 = NumpyELMClassifier(n_hidden=512, seed=0).fit(X[tr], y[tr])
+    assert np.allclose(est.beta_, est2.beta_)
+    return f"ELM learns (score {sc:.3f}), row-parity + determinism ok, lam={est.lam_}"
+
+
+ALL.append(test_elm_learning_parity_and_determinism)
+
+
+def test_fuzzy_memberships_separated_blobs_and_soft_weights():
+    from src.fuzzy import fuzzy_regime_memberships, soft_balance_weights
+    rng = np.random.default_rng(4)
+    n0 = 400
+    X0 = rng.normal(loc=-3.0, scale=0.7, size=(n0, 4))
+    X1 = rng.normal(loc=3.0, scale=0.7, size=(n0, 4))
+    X = np.vstack([X0, X1])
+    truth = np.array([0] * n0 + [1] * n0)
+    U, info = fuzzy_regime_memberships(X, seed=0, n_clusters=2, m=2.0)
+    hard = np.argmax(U, axis=1)
+    acc = max(np.mean(hard == truth), np.mean((1 - hard) == truth))
+    assert acc > 0.90, f"FCM failed on separated blobs: acc={acc:.3f}"
+    assert np.allclose(U.sum(axis=1), 1.0, atol=1e-5)
+    assert info["partition_coefficient"] > 0.6
+    w = soft_balance_weights(U)
+    assert abs(w.mean() - 1.0) < 1e-9 and w.min() > 0
+    U2, _ = fuzzy_regime_memberships(X, seed=0, n_clusters=2, m=2.0)
+    assert np.allclose(U, U2)
+    return f"FCM separates blobs (acc {acc:.3f}, PC {info['partition_coefficient']:.3f})"
+
+
+ALL.append(test_fuzzy_memberships_separated_blobs_and_soft_weights)

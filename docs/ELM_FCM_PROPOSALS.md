@@ -132,3 +132,37 @@ train-fitted centers only).
    tests (Checkpoint C), then real-data grouped A/B after B1 (Checkpoint D),
    judged by pre-registered criteria (Checkpoint E).
 3. AIS remains deferred; neuro-fuzzy/NRS untouched this cycle.
+
+## Gate results (executed, synthetic seed 7 — `scripts/benchmark_soft_pilots.py`)
+
+**ELM_GATE: FAIL (pre-registered bar).** Gated config (H=1024, tanh,
+3-seed average, λ by inner random split): transfer 0.4896 vs dlp 0.4969,
+diff −0.0073 (bar −0.005). Context: ELM *beat* dlp on random OOF
+(0.9338 vs 0.9232) and grouped OOF (0.9256 vs 0.9157); logreg remained best
+on transfer (0.5307). Design flaws found: inner split chose λ=100, the
+grid **edge** (also on unit-test synthetic) — grid too narrow and/or
+random-split λ selection is same-mixture-biased. Exploratory post-hoc
+probe (NOT a gate pass): H=2048 → transfer 0.4956 (diff −0.0013). Any ELM
+continuation needs a *fresh* pre-registration (extended λ grid and/or
+grouped inner split, H=2048) — bars are not moved retroactively.
+
+**SOFT_BALANCE: FAIL.** Soft weights came out exactly uniform
+(w∈[1.000,1.000], soft ≡ ERM to 4 decimals in every arm) because FCM
+memberships collapsed to the trivial partition (PC = 1/k = 0.125) in
+full-dim, PCA-16, and m∈{1.2, 1.5, 2.0}. Root cause (verified numerically):
+regimes overlap heavily in feature space → distances concentrate →
+u∝d^(−2/(m−1)) ≈ uniform → centres merge to the global mean (fixed
+point). Membership features were likewise inert (logreg+U ≡ logreg).
+Unit tests confirm the FCM implementation is correct where clusters are
+separated (two-blob synthetic: PC 0.974, acc 1.000) — the failure is a
+method/data-geometry mismatch on this competition's regime structure
+(synthetic). **FCM line: killed on synthetic evidence**; revisit only if
+real B1 diagnostics show well-separated regime clusters.
+
+Deliverables this checkpoint: `src/elm.py`, `src/fuzzy.py`,
+`scripts/benchmark_soft_pilots.py`, tests
+`test_elm_learning_parity_and_determinism`,
+`test_fuzzy_memberships_separated_blobs_and_soft_weights` (both PASS,
+with fast-score/FM regressions). No pipeline/default/package changes.
+ELM/FCM remain classified `NumpyELMClassifier`/standalone utilities —
+not wired into `src/models.py` pending a fresh user decision.
