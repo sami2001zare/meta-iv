@@ -29,7 +29,8 @@ import numpy as np
 
 from .scoring_fast import fast_score_codes
 
-_LAM_GRID = (1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0)
+_LAM_GRID = (1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 3e-1, 1.0, 3.0,
+             10.0, 30.0, 100.0, 300.0, 1e3, 3e3, 1e4)
 
 
 def _standardize(X, center, scale):
@@ -47,12 +48,15 @@ class NumpyELMClassifier:
     """Random-feature ELM: frozen tanh projection + ridge output solve."""
 
     def __init__(self, n_hidden=1024, lam_grid=_LAM_GRID, seed=42,
-                 chunk_rows=8192, val_frac=0.2):
+                 chunk_rows=8192, val_frac=0.2, lam_selection="grouped"):
         self.n_hidden = int(n_hidden)
         self.lam_grid = tuple(float(v) for v in lam_grid)
         self.seed = int(seed)
         self.chunk_rows = int(chunk_rows)
         self.val_frac = float(val_frac)
+        # "grouped": lambda by pseudo-regime-grouped inner CV (pilot v2
+        # pre-registration); "random": legacy stratified inner split.
+        self.lam_selection = str(lam_selection)
 
     # -- internals ---------------------------------------------------------
     def _hidden(self, X):
@@ -84,6 +88,39 @@ class NumpyELMClassifier:
         except np.linalg.LinAlgError:
             return np.linalg.lstsq(A, B, rcond=None)[0]
 
+    def _select_lam_grouped(self, X, y, w):
+        """Lambda by 3-fold pseudo-regime-grouped inner OOF official score.
+
+        One eigendecomposition per fold Gram matrix makes the whole grid
+        cheap: beta(lam) = Q diag(1/(ev+lam)) Q^T B. Returns
+        (best_lam, best_score) or (None, None) to trigger random fallback.
+        """
+        from .combiner import regime_groups
+        from .validation import grouped_kfold_splits
+        try:
+            groups = regime_groups(X, seed=self.seed, n_clusters=8)
+            splits = grouped_kfold_splits(3, y, groups, seed=self.seed)
+        except Exception:
+            return None, None
+        if len(splits) < 2:
+            return None, None
+        folds = []
+        for tr, va in splits:
+            G, B = self._gram(X, w, tr)
+            ev, Q = np.linalg.eigh(G)
+            folds.append((Q, ev, Q.T @ B, self._hidden(X[va]), va))
+        best_lam, best_score = self.lam_grid[0], -np.inf
+        for lam in self.lam_grid:
+            oof_logits = np.zeros((len(y), len(self.classes_)))
+            for Q, ev, QB, Hva, va in folds:
+                beta = Q @ (QB / (ev + float(lam))[:, None])
+                oof_logits[va] = Hva @ beta
+            sc = fast_score_codes(self._codes,
+                                  np.argmax(oof_logits, axis=1))["score"]
+            if sc > best_score:
+                best_score, best_lam = float(sc), float(lam)
+        return best_lam, best_score
+
     # -- sklearn-style API ---------------------------------------------------
     def fit(self, X, y, sample_weight=None, groups=None):
         # groups accepted for fit_member compatibility; ELM pilot ignores them.
@@ -114,28 +151,33 @@ class NumpyELMClassifier:
             w = w * np.asarray(sample_weight, dtype=np.float64)
         w = w / w.mean()
 
-        # Inner stratified split for lambda selection (official hard score).
-        tr_parts, va_parts = [], []
-        for c in range(C):
-            pos = np.where(self._codes == c)[0]
-            rng.shuffle(pos)
-            cut = int(round(len(pos) * (1.0 - self.val_frac))) if len(pos) > 4 else len(pos)
-            tr_parts.append(pos[:cut])
-            va_parts.append(pos[cut:])
-        tr = np.concatenate(tr_parts) if tr_parts else np.arange(n)
-        va = np.concatenate(va_parts) if va_parts else tr
-        G_tr, B_tr = self._gram(X, w, tr)
-        H_va = self._hidden(X[va]) if len(va) else np.zeros((0, self.n_hidden))
-        best_lam, best_score = self.lam_grid[0], -np.inf
-        for lam in self.lam_grid:
-            beta = self._solve(G_tr, B_tr, lam)
-            if len(va):
-                pred = np.argmax(H_va @ beta, axis=1)
-                sc = fast_score_codes(self._codes[va], pred)["score"]
-            else:
-                sc = 0.0
-            if sc > best_score:
-                best_score, best_lam = float(sc), float(lam)
+        # Inner lambda selection by official hard score (never outer rows).
+        best_lam, best_score = (self._select_lam_grouped(X, y, w)
+                                if self.lam_selection == "grouped"
+                                else (None, None))
+        if best_lam is None:
+            # Fallback (or lam_selection="random"): stratified inner split.
+            tr_parts, va_parts = [], []
+            for c in range(C):
+                pos = np.where(self._codes == c)[0]
+                rng.shuffle(pos)
+                cut = int(round(len(pos) * (1.0 - self.val_frac))) if len(pos) > 4 else len(pos)
+                tr_parts.append(pos[:cut])
+                va_parts.append(pos[cut:])
+            tr = np.concatenate(tr_parts) if tr_parts else np.arange(n)
+            va = np.concatenate(va_parts) if va_parts else tr
+            G_tr, B_tr = self._gram(X, w, tr)
+            H_va = self._hidden(X[va]) if len(va) else np.zeros((0, self.n_hidden))
+            best_lam, best_score = self.lam_grid[0], -np.inf
+            for lam in self.lam_grid:
+                beta = self._solve(G_tr, B_tr, lam)
+                if len(va):
+                    pred = np.argmax(H_va @ beta, axis=1)
+                    sc = fast_score_codes(self._codes[va], pred)["score"]
+                else:
+                    sc = 0.0
+                if sc > best_score:
+                    best_score, best_lam = float(sc), float(lam)
         self.lam_ = float(best_lam)
         self.inner_val_score_ = float(best_score)
 
