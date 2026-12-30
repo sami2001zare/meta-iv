@@ -57,3 +57,9 @@ stops.** `src/elm.py` remains in-repo as an archived, unwired utility
 legitimate untested hypothesis remains — ensemble-*addition* value via
 decorrelation (standalone transfer is arguably the wrong criterion for a
 diversity member) — which would require its own fresh pre-registration.
+
+## Final user decision
+**ELM line killed entirely; soft-computing track closed** (user). The
+ensemble-addition hypothesis noted above was explicitly declined.
+`src/elm.py` archived unwired for reproducibility. Main track (B1 → B2)
+resumes as the sole programme.

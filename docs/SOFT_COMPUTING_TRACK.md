@@ -164,3 +164,27 @@ Correction recorded: journal ELM paper authors are Huang, Zhu & Siew
 (Neurocomputing 2006), multiclass extension Huang et al. 2012 — earlier
 "Widrow" attribution belonged to the conference lineage. No implementation
 yet; synthetic-gate implementation requires fresh approval.
+
+## CLOSED (user decision) — final disposition
+
+The soft-computing track is **closed**. No further pilots will be run.
+
+| Method | Disposition | Evidence |
+|---|---|---|
+| Fuzzy C-Means | **Killed** | Memberships collapse to trivial partition (PC=1/k) in full-dim, PCA-16, m∈{1.2,1.5,2} on synthetic regimes; soft weights ≡ uniform. Implementation correct on separated data (unit test PC 0.974) — method/data-geometry mismatch. Revisit only if real B1 diagnostics ever show well-separated regime clusters |
+| Extreme Learning Machines | **Killed after two gate failures** | v1 (H=1024): transfer diff −0.0073 vs pre-set bar −0.005. v2 fresh pre-registration (H=2048, λ≤1e4, grouped inner-λ): diff −0.0103 despite best grouped OOF. Standalone-transfer hypothesis falsified on synthetic suite; ensemble-addition variant declined by user |
+| Neuro-Fuzzy | Never piloted | Deferred at proposal ranking (high difficulty, low EV); track closed before its gate |
+| Neighborhood Rough Sets | Never piloted | Deferred (scalability risk O(n²) at 316k rows) |
+| Artificial Immune Systems | Deferred, then track closed | Redundant with `centroid_knn`; searcher-swap does not fix fitness honesty |
+
+`src/elm.py` and `src/fuzzy.py` remain in the repository as archived,
+unit-tested, **unwired** utilities (not in `OPTIONAL_MEMBERS`, no package
+wiring) solely so the gate experiments stay reproducible. The track's
+final-comparison rule was never triggered because no soft method passed
+its gate; the CatBoost-alone comparator itself remains available in the
+main track as the existing opt-in `catboost` member.
+
+Lesson carried into the main track: on this problem, *validation honesty
+and simplicity under shift* dominate model-class novelty — consistent
+with the verified TableShift/DomainBed literature already in
+`docs/DISTRIBUTION_SHIFT.md`.
