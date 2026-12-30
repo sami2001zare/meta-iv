@@ -171,6 +171,15 @@ python scripts/step6_final_package.py                             # step 6: hold
 python tests/test_smoke.py                                        # unit + e2e tests
 ```
 
+**Per-step logs:** every step above (and the monolith runner) tees *all*
+console output to a timestamped file `reports/logs/step_<stage>_<timestamp>.log`
+(stages: `eda`, `features`, `select`, `oof`, `weights`, `final`,
+`train_monolith`). Each log starts with a header (time, argv, Python/platform,
+git commit) and ends with a footer (`status=OK|FAILED...`, duration), so a run
+can be validated afterwards by reading/grepping its logs, e.g.
+`Select-String -Path reports\logs\*.log -Pattern "HOLDOUT|Parity|ERROR|Traceback"`
+(PowerShell) or `grep -E "HOLDOUT|Parity|ERROR|Traceback" reports/logs/*.log`.
+
 The trainable package lives in `submission/` (`manifest.json`,
 `model.py`, `requirements.txt`, `artifacts/bundle.joblib` written by
 training). Each run also writes a uniquely named ZIP to

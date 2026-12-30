@@ -11,8 +11,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from src.pipeline import add_common_arguments, stage_features  # noqa: E402
+from src.step_logging import step_log  # noqa: E402
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     add_common_arguments(parser)
-    stage_features(parser.parse_args())
+    _args = parser.parse_args()
+    with step_log("features", _args.reports / "logs"):
+        stage_features(_args)

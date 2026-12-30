@@ -992,11 +992,18 @@ def stage_final(args) -> dict:
 
 
 def run_all(args):
-    stage_features(args)
-    stage_select(args)
-    stage_oof(args)
-    stage_weights(args)
-    return stage_final(args)
+    from .step_logging import step_log
+    _logs = Path(args.reports) / "logs"
+    with step_log("features", _logs):
+        stage_features(args)
+    with step_log("select", _logs):
+        stage_select(args)
+    with step_log("oof", _logs):
+        stage_oof(args)
+    with step_log("weights", _logs):
+        stage_weights(args)
+    with step_log("final", _logs):
+        return stage_final(args)
 
 
 # ----------------------------------------------------------------------
@@ -1016,7 +1023,12 @@ def main(argv=None):
           "oof": stage_oof, "weights": stage_weights,
           "final": stage_final, "all": run_all}[args.stage]
     try:
-        fn(args)
+        if args.stage == "all":
+            fn(args)  # run_all logs each stage separately
+        else:
+            from .step_logging import step_log
+            with step_log(args.stage, Path(args.reports) / "logs"):
+                fn(args)
     except StageError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         raise SystemExit(2)

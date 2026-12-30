@@ -1231,3 +1231,33 @@ def test_wasserstein_and_fold_scheme_recording():
 
 
 ALL.append(test_wasserstein_and_fold_scheme_recording)
+
+
+def test_step_logging_writes_file_and_restores():
+    import tempfile
+    from pathlib import Path as _P
+
+    from src.step_logging import step_log
+    _out, _err = sys.stdout, sys.stderr
+    with tempfile.TemporaryDirectory() as td:
+        _logs = _P(td) / "logs"
+        with step_log("demo", _logs):
+            print("hello-step-log")
+        assert sys.stdout is _out and sys.stderr is _err
+        try:
+            with step_log("demo-fail", _logs):
+                raise ValueError("boom-marker")
+        except ValueError:
+            pass
+        assert sys.stdout is _out and sys.stderr is _err
+        _ok = sorted(_logs.glob("step_demo_*.log"))
+        _bad = sorted(_logs.glob("step_demo-fail_*.log"))
+        assert len(_ok) == 1 and len(_bad) == 1
+        _txt = _ok[0].read_text(encoding="utf-8")
+        assert "hello-step-log" in _txt and "status=OK" in _txt and "argv:" in _txt
+        _ftxt = _bad[0].read_text(encoding="utf-8")
+        assert "FAILED ValueError: boom-marker" in _ftxt and "Traceback" in _ftxt
+    return "step logs written, streams restored, failure recorded"
+
+
+ALL.append(test_step_logging_writes_file_and_restores)

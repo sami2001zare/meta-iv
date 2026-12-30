@@ -521,6 +521,21 @@ def write_bundle_within_size(bundle_path, *, columns, builder, selected_idx,
 
 
 def main():
+    """Monolith entry point: tee all output to a per-run step log.
+
+    The training body lives in _run_monolith(); this wrapper only adds
+    logging (see src/step_logging.py). --reports is pre-parsed (known
+    args only) so the log lands in the same reports dir the run uses.
+    """
+    _pre = argparse.ArgumentParser(add_help=False)
+    _pre.add_argument("--reports", type=Path, default=ROOT / "reports")
+    _known, _ = _pre.parse_known_args()
+    from src.step_logging import step_log
+    with step_log("train_monolith", _known.reports / "logs"):
+        _run_monolith()
+
+
+def _run_monolith():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--data", type=Path, default=ROOT / "data/data_snappy.parquet")
     ap.add_argument("--out", type=Path, default=ROOT / "submission")
