@@ -21,7 +21,7 @@ when its inputs (fingerprinted) have not changed:
           -> work/holdout_eval.json, submission package
 
 Or run everything (with checkpoint reuse) in one go:
-  python -m src.pipeline all --data data/data_snappy.parquet
+  python -m src.pipeline all --data data/train_benchmark_2.csv
 
 Re-run a stage from scratch with --force.  Changing a relevant option
 (e.g. --members, --quick, GA sizes, --seed) changes the stage
@@ -68,6 +68,7 @@ from src.outliers import extreme_row_mask, fit_robust_z, isolation_row_mask  # n
 from src.scoring_fast import (  # noqa: E402
     combine_probs, fast_score, predict_codes_from_probs, to_codes,
 )
+from src.data import resolve_data_path  # noqa: E402
 from src.train import (  # noqa: E402
     build_bundle, fit_member, load_data, stratified_subsample_idx,
     write_bundle_within_size,
@@ -126,7 +127,9 @@ def build_cfg(args) -> TrainConfig:
 
 
 def add_common_arguments(parser):
-    parser.add_argument("--data", type=Path, default=ROOT / "data/data_snappy.parquet")
+    parser.add_argument("--data", type=Path, default=None,
+                        help="training file (default: data/train_benchmark_2.csv, "
+                             "falling back to a real data/data_snappy.parquet)")
     parser.add_argument("--work-dir", type=Path, default=Path("work"))
     parser.add_argument("--reports", type=Path, default=ROOT / "reports")
     parser.add_argument("--out", type=Path, default=ROOT / "submission")
@@ -274,8 +277,9 @@ def stage_features(args) -> dict:
     cfg = build_cfg(args)
     work = Path(args.work_dir)
     work.mkdir(parents=True, exist_ok=True)
-    log(f"Loading {args.data} (for fingerprint + builder fit) ...")
-    df = load_data(Path(args.data))
+    data_path = resolve_data_path(args.data)
+    log(f"Loading {data_path} (for fingerprint + builder fit) ...")
+    df = load_data(data_path)
     columns = [c for c in df.columns if c != "label"]
     y_all = df["label"].to_numpy(dtype=int)
     X_raw = df[columns].to_numpy(dtype=np.float32)
@@ -708,8 +712,9 @@ def stage_final(args) -> dict:
         "ga_regime_grouped": cfg.ga_regime_grouped,
     })
 
-    log(f"Loading {args.data} for final fits (fingerprint check) ...")
-    df = load_data(Path(args.data))
+    data_path = resolve_data_path(args.data)
+    log(f"Loading {data_path} for final fits (fingerprint check) ...")
+    df = load_data(data_path)
     columns = meta["columns"]
     y_all = df["label"].to_numpy(dtype=int)
     X_raw = df[columns].to_numpy(dtype=np.float32)

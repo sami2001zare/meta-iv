@@ -23,7 +23,7 @@ proxies, not true periods.  Treat outputs as hypotheses ranked by
 evidence strength, not proof.
 
 Usage:
-  python scripts/analyze_shift.py --data data/data_snappy.parquet
+  python scripts/analyze_shift.py --data data/train_benchmark_2.csv
       [--out-dir reports] [--seed 42] [--n-clusters 16]
 """
 from __future__ import annotations
@@ -156,16 +156,15 @@ def analyze(X, y, feature_names, *, seed=42, n_clusters=16, ks_subsample=8000):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--data", type=Path, default=ROOT / "data/data_snappy.parquet")
+    ap.add_argument("--data", type=Path, default=None,
+                    help="training file (default: CSV, else real parquet)")
     ap.add_argument("--out-dir", type=Path, default=ROOT / "reports")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--n-clusters", type=int, default=16)
     args = ap.parse_args()
 
-    if str(args.data).endswith(".parquet"):
-        df = pd.read_parquet(args.data)
-    else:
-        df = pd.read_csv(args.data)
+    from src.data import load_data as _load_data
+    df = _load_data(args.data)
     cols = [c for c in df.columns if c != "label"]
     X = df[cols].to_numpy(dtype=np.float32)
     y = df["label"].to_numpy(dtype=int)

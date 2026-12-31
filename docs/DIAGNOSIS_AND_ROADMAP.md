@@ -161,7 +161,7 @@ Caveat: synthetic data only; the real-data verdict requires
 
 1. `git lfs pull`, then `python scripts/check_package.py --package <scored ZIP>`
    on the exact ZIP that scored 0.4268 (hypotheses H4/H6).
-2. `python scripts/analyze_shift.py --data data/data_snappy.parquet`
+2. `python scripts/analyze_shift.py        # reads data/train_benchmark_2.csv by default`
    (real pseudo-regime prevalence/PSI/KS/correlation drift).
 3. `python scripts/benchmark_baselines.py --data real` under
    random/grouped/transfer protocols.

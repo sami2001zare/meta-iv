@@ -1,7 +1,7 @@
 """Step 2: fit feature builder on train80 and cache candidate features.
 
 Run once; later steps reuse work/ checkpoints:
-  python scripts/step2_build_features.py --data data/data_snappy.parquet
+  python scripts/step2_build_features.py --data data/train_benchmark_2.csv
 """
 import argparse
 import sys

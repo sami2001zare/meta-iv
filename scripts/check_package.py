@@ -16,7 +16,7 @@ settles which, on YOUR data in YOUR packaging environment:
 
 Usage:
   python scripts/check_package.py --package submissions/<zip or dir> \\
-      --data data/data_snappy.parquet --rows tail --n-rows 5000
+      --data data/train_benchmark_2.csv --rows tail --n-rows 5000
 
 Interpretation:
   * member exceptions > 0  -> serving bug: failing members poison every
@@ -67,14 +67,24 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--package", type=Path, required=True,
                     help="submission directory or ZIP")
-    ap.add_argument("--data", type=Path, default=ROOT / "data/data_snappy.parquet")
+    ap.add_argument("--data", type=Path, default=None,
+                    help="training file (default: CSV, else real parquet)")
     ap.add_argument("--rows", choices=["tail", "head", "random"], default="tail",
                     help="which rows of the data file to replay")
     ap.add_argument("--n-rows", type=int, default=5000)
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
-    pkg = _load_package(args.package.resolve())
+    package = args.package.resolve()
+    if not package.exists():
+        print(f"ERROR: package not found: {package}", file=sys.stderr)
+        return 2
+    pkg = _load_package(package)
+    if not (pkg / "manifest.json").exists():
+        print(f"ERROR: {package} has no manifest.json (not a submission "
+              "package / ZIP); run src.pipeline final or pass a valid path.",
+              file=sys.stderr)
+        return 2
     manifest = json.loads((pkg / "manifest.json").read_text())
     module_name, class_name = manifest["entrypoint"].split(":")
     sys.path.insert(0, str(pkg))
@@ -111,10 +121,8 @@ def main():
     model._member_probs = wrapped_member
     model._row_features = wrapped_row_features
 
-    if args.data.suffix == ".parquet":
-        df = pd.read_parquet(args.data)
-    else:
-        df = pd.read_csv(args.data)
+    from src.data import load_data as _load_data
+    df = _load_data(args.data)
     if "label" not in df.columns:
         raise ValueError("data has no 'label' column")
     n_all = len(df)

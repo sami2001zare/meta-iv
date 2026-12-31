@@ -1,7 +1,8 @@
 """End-to-end training pipeline for Benchmark 2.
 
 Stages (all preprocessing fitted on training sections only):
-  1. Load parquet/csv; README split = first 80% train / last 20% holdout
+  1. Load the training file (CSV first, parquet accepted; src/data.py);
+     README split = first 80% train / last 20% holdout
      (file order is shuffled; holdout is touched exactly once, at stage 6).
   2. Row-wise feature builder fitted on train80 (winsorize + median
      impute + missing indicators + |x| + signed-log + row aggregates +
@@ -19,9 +20,9 @@ Stages (all preprocessing fitted on training sections only):
      and latency through the packaged Model.
 
 Examples:
-  python -m src.train --data data/data_snappy.parquet --out submission
-  python -m src.train --data data/data_snappy.parquet --quick   # smoke run
-  python -m src.train --data data/data_snappy.parquet --eda-only
+  python -m src.train --data data/train_benchmark_2.csv --out submission
+  python -m src.train --data data/train_benchmark_2.csv --quick   # smoke run
+  python -m src.train --data data/train_benchmark_2.csv --eda-only
 """
 from __future__ import annotations
 
@@ -50,6 +51,7 @@ from ea_sdk.metrics import evaluate as sdk_evaluate  # noqa: E402
 from src.calibration import fit_temperatures, temper_member_probs, temper_probs  # noqa: E402
 from src.combiner import apply_combiner, choose_combiner, equal_voting_spec, evaluate_combiners, expanded_weights, fit_combiner, regime_groups, with_tuned_offsets  # noqa: E402
 from src.config import TrainConfig  # noqa: E402
+from src.data import resolve_data_path  # noqa: E402
 from src.shift import compute_shift_groups, compute_shift_weights  # noqa: E402
 from src.validation import grouped_kfold_splits, shrink_offsets, shrink_weights  # noqa: E402
 from src.disagreement import disagreement_report, format_markdown  # noqa: E402
@@ -88,29 +90,10 @@ def stratified_subsample_idx(y, idx, max_n, seed):
     return out[:max_n]
 
 
-def load_data(path: Path) -> pd.DataFrame:
-    suffix = path.suffix.lower()
-    if suffix == ".parquet":
-        df = pd.read_parquet(path, dtype_backend="pyarrow", engine="pyarrow")
-        # pyarrow-backed frame -> plain numpy-backed float32 features.
-        out = {}
-        for c in df.columns:
-            if c == "label":
-                out[c] = df[c].to_numpy()
-            else:
-                out[c] = pd.to_numeric(df[c].to_numpy(), errors="coerce").astype(np.float32)
-        df = pd.DataFrame(out)
-    elif suffix in (".csv",):
-        df = pd.read_csv(path)
-    else:
-        raise ValueError(f"Unsupported data suffix: {suffix}")
-    if "label" not in df.columns:
-        raise ValueError("Missing target column 'label'")
-    df = df[df["label"].notna()].copy()
-    df["label"] = df["label"].astype(int)
-    if not set(np.unique(df["label"])) <= set(LABELS):
-        raise ValueError(f"Labels must be subset of {LABELS}, got {np.unique(df['label'])}")
-    return df
+def load_data(path: Path | str | None = None) -> pd.DataFrame:
+    """Load the training table (CSV-first; see src/data.py)."""
+    from src.data import load_data as _load
+    return _load(path)
 
 
 def _fit_weighted(est, X, y, sample_weight=None, groups=None):
@@ -537,7 +520,9 @@ def main():
 
 def _run_monolith():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--data", type=Path, default=ROOT / "data/data_snappy.parquet")
+    ap.add_argument("--data", type=Path, default=None,
+                    help="training file (default: data/train_benchmark_2.csv, "
+                         "falling back to a real data/data_snappy.parquet)")
     ap.add_argument("--out", type=Path, default=ROOT / "submission")
     ap.add_argument("--reports", type=Path, default=ROOT / "reports")
     ap.add_argument("--quick", action="store_true", help="tiny configs for smoke runs")
@@ -622,8 +607,9 @@ def _run_monolith():
     summary = {"config": vars(cfg), "members": list(cfg.members)}
 
     # ---------------- Stage 1: load + README split ----------------
-    log(f"Loading {args.data}")
-    df = load_data(args.data)
+    data_path = resolve_data_path(args.data)
+    log(f"Loading {data_path}")
+    df = load_data(data_path)
     columns = [c for c in df.columns if c != "label"]
     y_all = df["label"].to_numpy(dtype=int)
     X_all_raw = df[columns].to_numpy(dtype=np.float32)
@@ -1104,7 +1090,7 @@ def _run_monolith():
                        "member_level": cfg.member_level,
                        "final_fit": cfg.final_fit},
             "seed": cfg.seed,
-            "data_version": str(args.data),
+            "data_version": str(data_path),
             "feature_set": (f"selected {len(selected_idx)}/"
                             f"{(summary.get('feature_selection') or {}).get('n_candidates', '?')}"),
             "model": "+".join(cfg.members),

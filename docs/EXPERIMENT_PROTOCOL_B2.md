@@ -31,14 +31,14 @@ therefore a *selection* signal, never an expected test score.
 ## 1. B1 — real-data diagnostic pack (user, local machine)
 
 Run in order; paste back the listed outputs. Real file check first:
-`data/data_snappy.parquet` must be **248,093,781 bytes** (not the 134-byte
+`data/train_benchmark_2.csv` must be **248,093,781 bytes** (not the 134-byte
 LFS pointer).
 
 ```bash
 git lfs pull
 python scripts/check_package.py --package <PATH-TO-SCORED-ZIP> \
-    --data data/data_snappy.parquet --rows tail --n-rows 5000
-python scripts/analyze_shift.py --data data/data_snappy.parquet \
+    --data data/train_benchmark_2.csv --rows tail --n-rows 5000
+python scripts/analyze_shift.py --data data/train_benchmark_2.csv \
     --out-dir reports_shift            # defaults: seed 42, 16 clusters
 python scripts/benchmark_baselines.py --data real --seed 7
 ```

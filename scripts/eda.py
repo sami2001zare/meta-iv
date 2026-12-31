@@ -1,4 +1,4 @@
-"""EDA CLI: python scripts/eda.py --data data/data_snappy.parquet"""
+"""EDA CLI: python scripts/eda.py --data data/train_benchmark_2.csv"""
 import argparse
 import sys
 from pathlib import Path
@@ -12,7 +12,8 @@ from src.train import load_data  # noqa: E402
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--data", type=Path, default=ROOT / "data/data_snappy.parquet")
+    ap.add_argument("--data", type=Path, default=None,
+                    help="training file (default: CSV, else real parquet)")
     ap.add_argument("--out", type=Path, default=ROOT / "reports/eda.json")
     args = ap.parse_args()
     with step_log("eda", args.out.parent / "logs"):

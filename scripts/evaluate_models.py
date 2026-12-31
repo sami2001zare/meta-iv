@@ -239,7 +239,8 @@ def summarize(y, probs, groups):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--data", choices=["shift", "plain", "real"], default="shift")
-    ap.add_argument("--real-data", type=Path, default=ROOT / "data/data_snappy.parquet")
+    ap.add_argument("--real-data", type=Path, default=None,
+                    help="training file for --data real (default: CSV, else real parquet)")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--trials", type=int, default=30)
     ap.add_argument("--models", type=str, default=",".join(FAMILIES))
@@ -251,8 +252,8 @@ def main():
     optuna.logging.set_verbosity(optuna.logging.WARNING)
 
     if args.data == "real":
-        import pandas as pd
-        df = pd.read_parquet(args.real_data)
+        from src.data import load_data as _load_data
+        df = _load_data(args.real_data)
         cols = [c for c in df.columns if c != "label"]
         X_all = df[cols].to_numpy(dtype=np.float32)
         y_all = df["label"].to_numpy(dtype=int)

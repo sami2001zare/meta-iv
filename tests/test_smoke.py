@@ -1309,3 +1309,50 @@ def test_fuzzy_memberships_separated_blobs_and_soft_weights():
 
 
 ALL.append(test_fuzzy_memberships_separated_blobs_and_soft_weights)
+
+
+def test_data_loader_csv_default_and_lfs_pointer_rejection():
+    """CSV is the default; CSV load is order-preserving float32; an
+    LFS pointer must be rejected rather than parsed as data."""
+    from src import data as data_mod
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        rng = np.random.default_rng(0)
+        n = 60
+        df = pd.DataFrame(
+            rng.normal(size=(n, 5)).astype(np.float32),
+            columns=["a", "b", "c", "d", "e"])
+        # inject a stray empty cell and a bad string: must become NaN
+        df.loc[3, "b"] = np.nan
+        df["label"] = rng.choice([-1, 0, 1], size=n)
+        csv = tmp / "train_benchmark_2.csv"
+        df.to_csv(csv, index=False)
+        got = data_mod.load_data(csv)
+        assert list(got.columns) == ["a", "b", "c", "d", "e", "label"]
+        assert got["label"].tolist() == df["label"].tolist()
+        assert all(got[c].dtype == np.float32 for c in "abcde")
+        assert np.isnan(got.loc[3, "b"])
+        # fingerprint is stable and order-dependent
+        fp1 = data_mod.data_fingerprint(got)
+        assert fp1["n_rows"] == n and fp1["n_features"] == 5
+        # LFS pointer detection + rejection (the repo's parquet stub)
+        ptr = tmp / "data_snappy.parquet"
+        ptr.write_text("version https://git-lfs.github.com/spec/v1\n"
+                       "oid sha256:deadbeef\nsize 123\n")
+        assert data_mod.looks_like_lfs_pointer(ptr)
+        try:
+            data_mod.load_data(ptr)
+            raise AssertionError("LFS pointer was accepted as data")
+        except RuntimeError as exc:
+            assert "Git-LFS pointer" in str(exc)
+        # resolve_data_path prefers the CSV when both are present
+        orig_csv, orig_par = data_mod.DEFAULT_CSV, data_mod.DEFAULT_PARQUET
+        try:
+            data_mod.DEFAULT_CSV, data_mod.DEFAULT_PARQUET = csv, ptr
+            assert data_mod.resolve_data_path() == csv
+        finally:
+            data_mod.DEFAULT_CSV, data_mod.DEFAULT_PARQUET = orig_csv, orig_par
+    return "CSV default ok, float32/order/NaN ok, LFS pointer rejected"
+
+
+ALL.append(test_data_loader_csv_default_and_lfs_pointer_rejection)

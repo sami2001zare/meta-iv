@@ -45,7 +45,7 @@ pip install -r requirements.txt
 ```python
 import pandas as pd
 
-df = pd.read_parquet("data/data_snappy.parquet", dtype_backend='pyarrow', engine='pyarrow')
+df = pd.read_csv("data/train_benchmark_2.csv")  # ~700 MB text; ~30-60 s to parse
 assert df["label"].isin([-1, 0, 1]).all()
 
 # Use the supplied shuffled order for the same split as ea_sdk/replay.py.
@@ -166,10 +166,19 @@ python scripts/step4_oof_disagreement.py                          # step 4: OOF 
 python scripts/step5_ensemble_weights.py                          # step 5: combiner (auto-selected) + temperatures
 python scripts/step6_final_package.py                             # step 6: holdout check + package
 
-# …or all at once:  python -m src.pipeline all --data data/data_snappy.parquet
-# …or the monolithic runner:  python -m src.train --data data/data_snappy.parquet [--quick]
+# …or all at once:  python -m src.pipeline all
+# …or the monolithic runner:  python -m src.train [--quick]
+# (both read data/train_benchmark_2.csv by default; pass --data to override)
 python tests/test_smoke.py                                        # unit + e2e tests
 ```
+
+**Data file / shift work:** the CLI defaults now read
+`data/train_benchmark_2.csv` (CSV-first; a real parquet is still
+accepted, an LFS pointer is rejected). Verify with
+`python scripts/verify_data.py`. The end-to-end investigation
+runbook for the scored submission + distribution-shift validation is
+`docs/RUNBOOK_SHIFT.md` (check_submission -> simple_vs_complex ->
+offset_shrinkage_lab -> run_b2_arms).
 
 **Per-step logs:** every step above (and the monolith runner) tees *all*
 console output to a timestamped file `reports/logs/step_<stage>_<timestamp>.log`

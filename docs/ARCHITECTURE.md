@@ -25,7 +25,7 @@ means docs and code disagree.
 
 ```mermaid
 flowchart TD
-    A[data_snappy.parquet<br/>117 features + label, shuffled] --> B[Step 2: RowFeatureBuilder<br/>fit on first 80%]
+    A[train_benchmark_2.csv<br/>117 features + label, shuffled] --> B[Step 2: RowFeatureBuilder<br/>fit on first 80%]
     B --> C[~374 candidate features<br/>clip/impute/abs/log/aggs/pairs]
     C --> D[Step 3: feature-mask GA v3<br/>fast-LGBM proxy, polish]
     D --> E[Step 4: member OOF<br/>StratifiedKFold, 13 default members]

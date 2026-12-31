@@ -41,7 +41,7 @@ Consequences that shape the whole design:
 
 ## 1. Data
 
-- `data/data_snappy.parquet` (248 MB, Git LFS): ~316k rows × (117
+- `data/train_benchmark_2.csv` (CSV, the default now; ~700 MB text): ~316k rows × (117
   features + `label` ∈ {-1, 0, 1}); the README's 63,228-row validation
   slice is 20% of 316,140 rows. On a fresh clone run `git lfs pull`.
 - Class 0 is a real class ("neither barrier hit"), not missing data.
@@ -49,7 +49,7 @@ Consequences that shape the whole design:
 - Imbalance is handled with class weights / balanced subsampling and
   explicit per-class offsets (below), never by resampling the holdout.
 
-EDA: `python scripts/eda.py --data data/data_snappy.parquet`
+EDA: `python scripts/eda.py` (reads data/train_benchmark_2.csv by default)
 (writes `reports/eda.json/.md`).
 
 ## 2. Outliers & missing values (Cookbook ch. 01 + ch. 05)
@@ -339,9 +339,9 @@ python scripts/step5_ensemble_weights.py        # step 5: GA weights/offsets (fa
 python scripts/step6_final_package.py           # step 6: holdout check (once) + final fits + package
 
 # …or everything in one go, reusing checkpoints where valid:
-python -m src.pipeline all --data data/data_snappy.parquet
+python -m src.pipeline all          # reads data/train_benchmark_2.csv
 # …or the original monolithic runner (no checkpoints):
-python -m src.train --data data/data_snappy.parquet
+python -m src.train                 # reads data/train_benchmark_2.csv
 
 # local replay check (needs CSV; see scripts/parquet_to_csv.py):
 python ea_sdk/replay.py --package submission --data data/train_benchmark_2.csv

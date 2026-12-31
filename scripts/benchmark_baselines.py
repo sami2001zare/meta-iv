@@ -18,7 +18,7 @@ Datasets:
 
 Usage:
   python scripts/benchmark_baselines.py [--data plain|shift|real]
-      [--real-data data/data_snappy.parquet] [--seed 7]
+      [--real-data data/train_benchmark_2.csv] [--seed 7]
       [--models logreg,lda,lgbm_a,ebm] [--out results.json]
 """
 from __future__ import annotations
@@ -91,12 +91,9 @@ def shift_data(seed):
 
 
 def real_data(path, seed):
-    import pandas as pd
+    from src.data import load_data as _load_data
     from src.features import RowFeatureBuilder
-    if str(path).endswith(".parquet"):
-        df = pd.read_parquet(path)
-    else:
-        df = pd.read_csv(path)
+    df = _load_data(path)
     cols = [c for c in df.columns if c != "label"]
     X_raw = df[cols].to_numpy(dtype=np.float32)
     y = df["label"].to_numpy(dtype=int)
@@ -129,7 +126,8 @@ def protocols(X, y, X_tr_extra, y_tr_extra, seed):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--data", choices=["plain", "shift", "real"], default="plain")
-    ap.add_argument("--real-data", type=Path, default=ROOT / "data/data_snappy.parquet")
+    ap.add_argument("--real-data", type=Path, default=None,
+                    help="training file for --data real (default: CSV, else real parquet)")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--models", type=str, default="",
                     help="comma list subset (default: all baselines)")
