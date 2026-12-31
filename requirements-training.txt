@@ -19,6 +19,7 @@ pyarrow==18.1.0
 xgboost==3.0.5
 catboost==1.2.8
 jsonschema==4.26.0
+optuna==4.1.0  # training-only HPO (evaluate_models.py); never shipped in submission/
 # Optional, training-only: TabPFN offline teacher for the distilled
 # `tabpfn` member (only its HistGB student ships).  Pulls torch
 # (large download -- on CPU-only machines install the CPU torch

@@ -1,0 +1,32 @@
+{
+  "method": "boruta",
+  "seconds": 32.87211585044861,
+  "fits_used": 3,
+  "masks_evaluated": 1,
+  "incumbent_size_cap": 87,
+  "finalist": {
+    "mean": 0.7844390652247822,
+    "std": 0.04107986174832358,
+    "worst": 0.7296052136095361,
+    "size": 63,
+    "innerB_proxy": 0.8837909112659884,
+    "downstream_grouped": 0.9313496424860752,
+    "downstream_transfer": 0.500559751575498
+  },
+  "pareto_front_size": 1,
+  "pareto_front": [
+    {
+      "mean": 0.7844390652247822,
+      "size": 63,
+      "std": 0.04107986174832358
+    }
+  ],
+  "extra_finalists": {
+    "boruta": {
+      "mean": 0.7844390652247822,
+      "std": 0.04107986174832358,
+      "worst": 0.7296052136095361,
+      "size": 63
+    }
+  }
+}

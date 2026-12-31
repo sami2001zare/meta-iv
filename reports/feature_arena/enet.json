@@ -1,0 +1,32 @@
+{
+  "method": "enet",
+  "seconds": 7.946300029754639,
+  "fits_used": 3,
+  "masks_evaluated": 1,
+  "incumbent_size_cap": 87,
+  "finalist": {
+    "mean": 0.7837254104192457,
+    "std": 0.028697277553860232,
+    "worst": 0.746623106049086,
+    "size": 86,
+    "innerB_proxy": 0.8863096943614687,
+    "downstream_grouped": 0.9311823845553011,
+    "downstream_transfer": 0.5049763762766388
+  },
+  "pareto_front_size": 1,
+  "pareto_front": [
+    {
+      "mean": 0.7837254104192457,
+      "size": 86,
+      "std": 0.028697277553860232
+    }
+  ],
+  "extra_finalists": {
+    "enet": {
+      "mean": 0.7837254104192457,
+      "std": 0.028697277553860232,
+      "worst": 0.746623106049086,
+      "size": 86
+    }
+  }
+}
