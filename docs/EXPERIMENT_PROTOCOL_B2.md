@@ -31,8 +31,10 @@ therefore a *selection* signal, never an expected test score.
 ## 1. B1 — real-data diagnostic pack (user, local machine)
 
 Run in order; paste back the listed outputs. Real file check first:
-`data/train_benchmark_2.csv` must be **248,093,781 bytes** (not the 134-byte
-LFS pointer).
+`data/train_benchmark_2.csv` must be the real organizer CSV (~700 MB of
+text, ~316k rows x 117 features), **not** the 134-byte parquet LFS
+pointer (the 248,093,781-byte figure is the parquet object's size).
+`python scripts/verify_data.py` checks this.
 
 ```bash
 git lfs pull

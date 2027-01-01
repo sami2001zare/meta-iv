@@ -70,7 +70,8 @@ def _reports_root(args) -> Path:
 
 
 def _cmd(tag: str, data: str | None, work_root: str, extra: list[str],
-         reports_root: str | Path = "reports") -> list[str]:
+         reports_root: str | Path = "reports",
+         preset: str | None = None, n_jobs: int | None = None) -> list[str]:
     """Pipeline command for one arm.
 
     Each arm gets its own work dir AND its own reports dir
@@ -86,6 +87,12 @@ def _cmd(tag: str, data: str | None, work_root: str, extra: list[str],
     if data:
         cmd += ["--data", data]
     cmd += extra
+    # Preset / cores are appended AFTER the arm's fixed flags so they can
+    # never silently replace a variable under test (e.g. --oof-grouped).
+    if preset:
+        cmd += ["--preset", preset]
+    if n_jobs is not None:
+        cmd += ["--n-jobs", str(n_jobs)]
     return cmd
 
 
@@ -99,6 +106,10 @@ def main():
                     help="per-arm work dir root (default work/arms)")
     ap.add_argument("--reports", type=str, default="reports",
                     help="reports dir where the pipeline writes final_summary.json")
+    ap.add_argument("--preset", choices=["server", "workstation"], default=None,
+                    help="preset applied to every arm (must be identical across arms)")
+    ap.add_argument("--n-jobs", type=int, default=None,
+                    help="core count applied to every arm")
     ap.add_argument("--extra", nargs=argparse.REMAINDER, default=[],
                     help="extra CLI args passed to the pipeline")
     ap.add_argument("--dry-run", action="store_true")
@@ -112,7 +123,8 @@ def main():
 
     if args.action == "plan":
         for tag, (desc, extra) in ARMS.items():
-            cmd = _cmd(tag, args.data, args.work_root, extra, _reports_root(args))
+            cmd = _cmd(tag, args.data, args.work_root, extra, _reports_root(args),
+                       args.preset, args.n_jobs)
             print(f"# {tag}: {desc}")
             print(shlex.join(cmd))
             print()
@@ -132,7 +144,8 @@ def main():
             return 2
         desc, extra_default = ARMS[args.tag]
         extra = list(args.extra) if args.extra else extra_default
-        cmd = _cmd(args.tag, args.data, args.work_root, extra, _reports_root(args))
+        cmd = _cmd(args.tag, args.data, args.work_root, extra, _reports_root(args),
+                   args.preset, args.n_jobs)
         print(f"# {args.tag}: {desc}\n$ " + shlex.join(cmd), flush=True)
         if args.dry_run:
             return 0
