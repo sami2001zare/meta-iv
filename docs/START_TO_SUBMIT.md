@@ -175,6 +175,26 @@ you want rebuilt. It writes:
 - `submissions/metaiv_b2_<ts>_seed42_full_<N>members_<combiner>_<fp>.zip`
   and `submissions/INDEX.md` / `runs.jsonl` (versioned ZIP + registry)
 
+### Already ran the pipeline but need the ZIP (built with `--no-zip`, or renamed)?
+
+The ZIP is just the four package files at the root of an archive — build it
+from the existing `submission/` dir without retraining:
+
+```bash
+python scripts/make_zip.py                       # submissions/metaiv_b2_<ts>_...zip
+python scripts/make_zip.py --name Jang.zip       # submissions/Jang.zip
+python scripts/make_zip.py --out "C:/Users/You/Desktop/Jang.zip"
+```
+
+`make_zip.py` refuses if `submission/artifacts/bundle.joblib` is missing
+(build the package first) and re-checks the 50 MB cap. (Manual equivalent:
+
+```bash
+cd submission && zip -r ../my_submission.zip manifest.json model.py requirements.txt artifacts
+```
+on Windows PowerShell: `Compress-Archive -Path manifest.json,model.py,requirements.txt,artifacts -DestinationPath ..\my_submission.zip`
+— keep the four entries at the archive root, not inside a folder.)
+
 Sanity checks on the output:
 
 ```bash
