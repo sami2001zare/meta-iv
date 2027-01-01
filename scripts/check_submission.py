@@ -90,10 +90,38 @@ def main():
     args = ap.parse_args()
 
     pkg = args.package if args.package.is_absolute() else (ROOT / args.package)
+    # Also check the path as typed relative to the CURRENT working dir: a
+    # relative path is usually meant from wherever the user ran the command.
+    if not pkg.exists() and not args.package.is_absolute():
+        cwd_rel = Path.cwd() / args.package
+        if cwd_rel.exists():
+            pkg = cwd_rel
     ident = _identity(pkg)
     print(json.dumps({"package_identity": ident}, indent=2, default=str))
     if not pkg.exists():
-        print("ERROR: package path does not exist", file=sys.stderr)
+        print(f"ERROR: package path does not exist: {pkg}", file=sys.stderr)
+        print(f"  (tried: {pkg}", file=sys.stderr)
+        if not args.package.is_absolute():
+            print(f"   and relative-to-cwd: {Path.cwd() / args.package})", file=sys.stderr)
+        # Show what IS around so the user can spot the real filename.
+        near = []
+        for base in (pkg.parent, Path("submissions"), Path("submission"),
+                     Path.cwd() / "submissions", Path.cwd()):
+            if base.is_dir():
+                hits = sorted(x.name for x in base.iterdir()
+                              if x.suffix in (".zip", ".joblib") or x.is_dir())
+                if hits:
+                    near.append((str(base), hits[:15]))
+        for base, hits in dict(near).items():
+            print(f"  contents of {base}: {hits}", file=sys.stderr)
+        import glob as _glob
+        zips = sorted(_glob.glob("**/*.zip", recursive=True))[:20]
+        if zips:
+            print("  ZIP files found under the repo: "
+                  + ", ".join(zips), file=sys.stderr)
+        print("  Pass the full path to the ZIP, e.g. "
+              "python scripts/check_submission.py --package "
+              "\"C:\\path\\to\\Jang.zip\"", file=sys.stderr)
         return 2
     if ident.get("manifest") is None:
         print("ERROR: no manifest.json in package", file=sys.stderr)
