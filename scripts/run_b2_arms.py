@@ -65,10 +65,23 @@ ARMS = {
 PROTOCOL = "docs/EXPERIMENT_PROTOCOL_B2.md"
 
 
-def _cmd(tag: str, data: str | None, work_root: str, extra: list[str]) -> list[str]:
+def _reports_root(args) -> Path:
+    return Path(getattr(args, "reports", "reports"))
+
+
+def _cmd(tag: str, data: str | None, work_root: str, extra: list[str],
+         reports_root: str | Path = "reports") -> list[str]:
+    """Pipeline command for one arm.
+
+    Each arm gets its own work dir AND its own reports dir
+    (``<reports_root>/b2_arms/<tag>/``) so stage artifacts and
+    final_summary.json never overwrite each other between arms.
+    """
     work = Path(work_root) / tag
+    reports = Path(reports_root) / "b2_arms" / tag
     cmd = [sys.executable, "-m", "src.pipeline", "all",
            "--work-dir", str(work),
+           "--reports", str(reports),
            "--no-zip"]
     if data:
         cmd += ["--data", data]
@@ -99,7 +112,7 @@ def main():
 
     if args.action == "plan":
         for tag, (desc, extra) in ARMS.items():
-            cmd = _cmd(tag, args.data, args.work_root, extra)
+            cmd = _cmd(tag, args.data, args.work_root, extra, _reports_root(args))
             print(f"# {tag}: {desc}")
             print(shlex.join(cmd))
             print()
@@ -111,7 +124,7 @@ def main():
         return 0
 
     if args.action == "criteria":
-        return _criteria(args.work_root, args.reports)
+        return _criteria(args.work_root, _reports_root(args))
 
     if args.action == "run":
         if not args.tag or args.tag not in ARMS:
@@ -119,7 +132,7 @@ def main():
             return 2
         desc, extra_default = ARMS[args.tag]
         extra = list(args.extra) if args.extra else extra_default
-        cmd = _cmd(args.tag, args.data, args.work_root, extra)
+        cmd = _cmd(args.tag, args.data, args.work_root, extra, _reports_root(args))
         print(f"# {args.tag}: {desc}\n$ " + shlex.join(cmd), flush=True)
         if args.dry_run:
             return 0
@@ -129,34 +142,40 @@ def main():
     return 0
 
 
-def _arm_summary(work_root: str):
-    """Read each arm's reports/final_summary.json + work holdout info."""
+def _arm_summary(work_root: str, reports_root: str | Path = "reports"):
+    """Read each arm's own final_summary.json (per-arm reports dir)."""
     root = Path(work_root)
-    reports = Path("reports")
+    rep_root = Path(reports_root)
     out = {}
     for tag in ARMS:
         arm = root / tag
         rec = {"work_dir": str(arm)}
-        fs = reports / "final_summary.json"
-        if fs.exists():
-            try:
-                payload = json.loads(fs.read_text())
-                rec["combiner_kind"] = payload.get("combiner_kind")
-                rec["offsets"] = payload.get("offsets")
-                rec["weights"] = payload.get("weights")
-                rec["config_offsets"] = {
-                    k: (payload.get("config") or {}).get(k)
-                    for k in ("offset_shrink", "weight_shrink", "oof_grouped",
-                              "ga_regime_grouped", "seed")}
-                hold = (payload.get("holdout") or {}).get("ensemble") or {}
-                rec["holdout_score"] = hold.get("score")
-                rec["holdout_mcc"] = hold.get("mcc")
-                rec["n_selected"] = payload.get("n_selected")
-                rec["combiner_evaluation"] = payload.get("combiner_evaluation")
-            except Exception as exc:  # noqa: BLE001
-                rec["error"] = f"final_summary unreadable: {exc}"
-        else:
-            rec["missing"] = "no reports/final_summary.json"
+        fs = rep_root / "b2_arms" / tag / "final_summary.json"
+        if not fs.exists():
+            # legacy layout: a single reports/final_summary.json
+            legacy = rep_root / "final_summary.json"
+            if legacy.exists():
+                fs = legacy
+            else:
+                rec["missing"] = f"no {rep_root}/b2_arms/{tag}/final_summary.json"
+                out[tag] = rec
+                continue
+        try:
+            payload = json.loads(fs.read_text())
+            rec["summary_path"] = str(fs)
+            rec["combiner_kind"] = payload.get("combiner_kind")
+            rec["offsets"] = payload.get("offsets")
+            rec["weights"] = payload.get("weights")
+            rec["config"] = {
+                k: (payload.get("config") or {}).get(k)
+                for k in ("offset_shrink", "weight_shrink", "oof_grouped",
+                          "ga_regime_grouped", "seed")}
+            hold = (payload.get("holdout") or {}).get("ensemble") or {}
+            rec["holdout_score"] = hold.get("score")
+            rec["holdout_mcc"] = hold.get("mcc")
+            rec["n_selected"] = payload.get("n_selected")
+        except Exception as exc:  # noqa: BLE001
+            rec["error"] = f"final_summary unreadable: {exc}"
         out[tag] = rec
     return out
 
@@ -168,7 +187,7 @@ def _criteria(work_root: str, reports: str = "reports"):
     read each arm right after it finishes or copy it aside; arms run
     sequentially and overwrite it.
     """
-    rows = _arm_summary(work_root)
+    rows = _arm_summary(work_root, reports)
     print(json.dumps(rows, indent=2))
     print(f"\nPre-registered gate: {PROTOCOL}")
     print("  adopt --oof-grouped iff mean-group gain >= +0.002 and "
